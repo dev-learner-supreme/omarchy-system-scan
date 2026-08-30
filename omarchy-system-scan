@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Omarchy System Scanner & Security Auditor  v5.0
+# Omarchy System Scanner & Security Auditor  v6.0
 # ==============================================================================
-# 1. Online Connectivity & Mirror Sync
-# 2. Security & File Robustness (SUID/SGID, permissions, LD_PRELOAD, hooks)
-# 3. Temporary Files & Disk Hygiene
-# 4. Firmware & CPU Microcode (live fwupdmgr)
-# 5. Threat & Persistence Indicators (listeners, crons, systemd, processes)
-# 6. Flatpak Audit (apps, remotes, permissions, updates)
-# 7. AppImage Audit (permissions, integrity)
-# 8. Omarchy Base Configuration & System Integrity
-# 9. Omarchy Plugins & GitHub Upstream Sync
-# 10. AI-Powered Deep Audit via agy CLI (Gemini 3.7 Flash High)
+# 1.  Online Connectivity, DNS & Mirror Sync
+# 2.  Security, Kernel & File Robustness (SUID, sudoers, sysctl, pacman -Qk)
+# 3.  Temporary Files & Disk Hygiene (Root, cache, build caches, journal, orphans)
+# 4.  Firmware & CPU Microcode (Microcode, BIOS/UEFI, fwupdmgr)
+# 5.  Threat, Network Exposure & Persistence (Firewall, listeners, systemd, timers)
+# 6.  Developer Toolchains & Environment (mise, gh, gcloud, Android SDK)
+# 7.  Secrets, Credentials & History Hygiene (Shell history leaks, key permissions)
+# 8.  Desktop Environment, Launchers & Symlinks (Broken symlinks, .desktop targets)
+# 9.  Backups & Time Machine Recovery (restic, omarchy-time-machine status)
+# 10. Flatpak & AppImage Security Audit (Permissions, remotes, SHA-256 hashes)
+# 11. Omarchy Desktop Configuration & Plugins Sync (Hyprland, shell.json, git sync)
+# 12. AI-Powered Deep Audit via agy CLI (Formatted with glow)
 # ==============================================================================
 
 BOLD="\033[1m"
@@ -43,8 +45,17 @@ increment_pass() { TOTAL_CHECKS=$((TOTAL_CHECKS+1)); PASSED_CHECKS=$((PASSED_CHE
 increment_warn() { TOTAL_CHECKS=$((TOTAL_CHECKS+1)); WARNED_CHECKS=$((WARNED_CHECKS+1)); }
 increment_fail() { TOTAL_CHECKS=$((TOTAL_CHECKS+1)); FAILED_CHECKS=$((FAILED_CHECKS+1)); }
 
+# Format markdown stream with glow if available, otherwise indent raw text
+format_markdown() {
+    if command -v glow >/dev/null 2>&1; then
+        CLICOLOR_FORCE=1 glow -s dark -w 90 - 2>/dev/null | sed 's/^/  /'
+    else
+        sed 's/^/  /'
+    fi
+}
+
 # ==============================================================================
-# SECTION 1: ONLINE STATUS & CONNECTIVITY
+# SECTION 1: ONLINE STATUS, DNS & CONNECTIVITY
 # ==============================================================================
 scan_online() {
     header "1. ONLINE STATUS & MIRROR CONNECTIVITY"
@@ -63,6 +74,21 @@ scan_online() {
     else
         echo -e "  ${TAG_WARN} GitHub Connectivity: Unreachable (plugin checks will be skipped)"
         increment_warn
+    fi
+
+    # DNS configuration & DNS-over-TLS check
+    if command -v resolvectl >/dev/null 2>&1; then
+        dns_server=$(resolvectl status 2>/dev/null | awk -F: '/Current DNS Server/{gsub(/^[ \t]+/,"",$2); print $2}' | head -n 1)
+        dot_status=$(resolvectl status 2>/dev/null | grep -i "DNSOverTLS" | head -n 1 | awk '{print $NF}' || true)
+        if [ -n "$dns_server" ]; then
+            echo -e "  ${TAG_PASS} DNS Resolver: ${dns_server} (DoT: ${dot_status:-default})"
+            increment_pass
+        else
+            echo -e "  ${TAG_INFO} DNS: Managed by systemd-resolved"
+        fi
+    elif [ -f /etc/resolv.conf ]; then
+        nameservers=$(grep "^nameserver" /etc/resolv.conf 2>/dev/null | awk '{print $2}' | paste -sd, -)
+        echo -e "  ${TAG_INFO} DNS Nameservers: ${nameservers:-None}"
     fi
 
     if command -v checkupdates >/dev/null 2>&1; then
@@ -85,11 +111,12 @@ scan_online() {
 }
 
 # ==============================================================================
-# SECTION 2: SECURITY & FILE INTEGRITY
+# SECTION 2: SECURITY, KERNEL & FILE INTEGRITY
 # ==============================================================================
 scan_security() {
-    header "2. SECURITY & FILE ROBUSTNESS"
+    header "2. SECURITY, KERNEL & FILE ROBUSTNESS"
 
+    # 1. SSH & GPG directory security
     if [ -d "$HOME/.ssh" ]; then
         ssh_perm=$(stat -c "%a" "$HOME/.ssh" 2>/dev/null || echo "000")
         if [ "$ssh_perm" = "700" ]; then
@@ -109,6 +136,22 @@ scan_security() {
                 increment_warn
             fi
         done < <(find "$HOME/.ssh" -maxdepth 1 -type f -name "id_*" ! -name "*.pub" -print0 2>/dev/null)
+
+        # Check authorized_keys if present
+        if [ -f "$HOME/.ssh/authorized_keys" ]; then
+            ak_perm=$(stat -c "%a" "$HOME/.ssh/authorized_keys" 2>/dev/null || echo "000")
+            ak_count=$(grep -v "^#" "$HOME/.ssh/authorized_keys" 2>/dev/null | grep -c . || true)
+            if [ "$ak_perm" = "600" ] || [ "$ak_perm" = "400" ]; then
+                echo -e "  ${TAG_PASS} ~/.ssh/authorized_keys: Mode $ak_perm ($ak_count key(s) configured)"
+                increment_pass
+            else
+                echo -e "  ${TAG_WARN} ~/.ssh/authorized_keys: Mode $ak_perm (Should be 600)"
+                increment_warn
+            fi
+        else
+            echo -e "  ${TAG_PASS} ~/.ssh/authorized_keys: None (Inbound SSH key login not configured)"
+            increment_pass
+        fi
     fi
 
     if [ -d "$HOME/.gnupg" ]; then
@@ -122,6 +165,7 @@ scan_security() {
         fi
     fi
 
+    # 2. LD_PRELOAD
     if [ -f /etc/ld.so.preload ] && [ -s /etc/ld.so.preload ]; then
         echo -e "  ${TAG_FAIL} /etc/ld.so.preload NON-EMPTY — possible library injection!"
         cat /etc/ld.so.preload | sed 's/^/      /'
@@ -131,6 +175,7 @@ scan_security() {
         increment_pass
     fi
 
+    # 3. SUID/SGID Binaries
     subheading "SUID / SGID Executables (pacman ownership verified)"
     current_suid=$(find /usr/bin /usr/lib /usr/local/bin /opt -type f \( -perm -4000 -o -perm -2000 \) 2>/dev/null | sort)
     unowned_suid=""
@@ -151,6 +196,59 @@ scan_security() {
         increment_warn
     fi
 
+    # 4. User Accounts & Privilege Escalation
+    subheading "User Accounts & Privilege Escalation"
+    uid_zero=$(awk -F: '($3 == 0) {print $1}' /etc/passwd 2>/dev/null || true)
+    if [ "$uid_zero" = "root" ]; then
+        echo -e "  ${TAG_PASS} UID 0 Accounts: Only 'root'"
+        increment_pass
+    else
+        echo -e "  ${TAG_FAIL} Unexpected UID 0 account(s): ${uid_zero}"
+        increment_fail
+    fi
+
+    sudoers_perm=$(stat -c "%a" /etc/sudoers 2>/dev/null || echo "unknown")
+    if [ "$sudoers_perm" = "440" ] || [ "$sudoers_perm" = "400" ]; then
+        echo -e "  ${TAG_PASS} /etc/sudoers: Mode $sudoers_perm (Secure)"
+        increment_pass
+    elif [ "$sudoers_perm" != "unknown" ]; then
+        echo -e "  ${TAG_WARN} /etc/sudoers: Mode $sudoers_perm (Should be 440)"
+        increment_warn
+    fi
+
+    # 5. Kernel Security Parameters (sysctl)
+    subheading "Kernel Security & Sysctl Hardening"
+    dmesg_res=$(sysctl -n kernel.dmesg_restrict 2>/dev/null || echo "?")
+    yama_scope=$(sysctl -n kernel.yama.ptrace_scope 2>/dev/null || echo "?")
+    
+    if [ "$dmesg_res" = "1" ]; then
+        echo -e "  ${TAG_PASS} kernel.dmesg_restrict: 1 (Unprivileged dmesg restricted)"
+        increment_pass
+    else
+        echo -e "  ${TAG_INFO} kernel.dmesg_restrict: $dmesg_res"
+    fi
+
+    if [ "$yama_scope" = "1" ] || [ "$yama_scope" = "2" ] || [ "$yama_scope" = "3" ]; then
+        echo -e "  ${TAG_PASS} kernel.yama.ptrace_scope: $yama_scope (Process memory inspection restricted)"
+        increment_pass
+    else
+        echo -e "  ${TAG_INFO} kernel.yama.ptrace_scope: $yama_scope"
+    fi
+
+    # 6. Core Base Packages File Integrity
+    subheading "Core Base Packages File Integrity"
+    pkg_check=$(pacman -Qk coreutils systemd bash pacman 2>/dev/null || true)
+    missing_files=$(echo "$pkg_check" | grep -v "0 missing files" || true)
+    if [ -z "$missing_files" ]; then
+        echo -e "  ${TAG_PASS} Core packages (coreutils, systemd, bash, pacman): All files intact"
+        increment_pass
+    else
+        echo -e "  ${TAG_FAIL} Core package file discrepancies:"
+        echo "$missing_files" | sed 's/^/      /'
+        increment_fail
+    fi
+
+    # 7. World-Writable Files
     subheading "World-Writable System Files"
     ww=$(find /etc /usr /var/log -type f -perm -0002 2>/dev/null)
     if [ -z "$ww" ]; then
@@ -162,6 +260,7 @@ scan_security() {
         increment_fail
     fi
 
+    # 8. Binaries in Temp Locations
     subheading "Binaries in Temp Locations"
     tmp_bins=$(find /tmp /var/tmp /dev/shm -maxdepth 4 -type f -perm /111 2>/dev/null \
         | grep -v "\.sh$" || true)
@@ -174,6 +273,7 @@ scan_security() {
         increment_warn
     fi
 
+    # 9. Omarchy Automation Hooks Audit
     subheading "Omarchy Automation Hooks Audit"
     hooks_dir="$HOME/.config/omarchy/hooks"
     if [ -d "$hooks_dir" ]; then
@@ -202,7 +302,7 @@ scan_security() {
 }
 
 # ==============================================================================
-# SECTION 3: DISK HYGIENE
+# SECTION 3: DISK HYGIENE & BUILD CACHES
 # ==============================================================================
 scan_hygiene() {
     header "3. TEMPORARY FILES & DISK HYGIENE"
@@ -215,6 +315,11 @@ scan_hygiene() {
         echo -e "  ${TAG_INFO} User Cache (~/.cache): ${BOLD}${cache_total:-0}${RESET}"
         du -h -d 1 "$HOME/.cache" 2>/dev/null | sort -hr | tail -n +2 | head -n 5 | sed 's/^/        /'
     fi
+
+    subheading "Developer & Package Build Caches"
+    [ -d "$HOME/.gradle/caches" ] && echo -e "  ${TAG_INFO} Gradle Cache (~/.gradle/caches): $(du -sh "$HOME/.gradle/caches" 2>/dev/null | awk '{print $1}')"
+    [ -d "$HOME/.npm" ] && echo -e "  ${TAG_INFO} NPM Cache (~/.npm): $(du -sh "$HOME/.npm" 2>/dev/null | awk '{print $1}')"
+    [ -d "$HOME/.m2" ] && echo -e "  ${TAG_INFO} Maven Repo (~/.m2): $(du -sh "$HOME/.m2" 2>/dev/null | awk '{print $1}')"
 
     if [ -d "/var/cache/pacman/pkg" ]; then
         pac_sz=$(du -sh /var/cache/pacman/pkg 2>/dev/null | awk '{print $1}')
@@ -308,11 +413,38 @@ scan_firmware() {
 }
 
 # ==============================================================================
-# SECTION 5: THREAT & PERSISTENCE INDICATORS
+# SECTION 5: THREAT, NETWORK EXPOSURE & PERSISTENCE
 # ==============================================================================
 scan_threats() {
-    header "5. THREAT & PERSISTENCE INDICATORS"
+    header "5. THREAT, NETWORK EXPOSURE & PERSISTENCE"
 
+    # 1. Firewall status
+    subheading "Host Firewall Status"
+    fw_active=false
+    if systemctl is-active --quiet ufw 2>/dev/null; then
+        echo -e "  ${TAG_PASS} Firewall: UFW active"
+        fw_active=true
+        increment_pass
+    elif systemctl is-active --quiet firewalld 2>/dev/null; then
+        echo -e "  ${TAG_PASS} Firewall: firewalld active"
+        fw_active=true
+        increment_pass
+    elif systemctl is-active --quiet nftables 2>/dev/null; then
+        echo -e "  ${TAG_PASS} Firewall: nftables active"
+        fw_active=true
+        increment_pass
+    elif systemctl is-active --quiet iptables 2>/dev/null; then
+        echo -e "  ${TAG_PASS} Firewall: iptables active"
+        fw_active=true
+        increment_pass
+    fi
+
+    if [ "$fw_active" = false ]; then
+        echo -e "  ${TAG_WARN} Firewall: No active host firewall daemon detected (ufw/nftables/firewalld inactive)"
+        increment_warn
+    fi
+
+    # 2. Listening Ports
     subheading "Active Network Listeners"
     listeners=$(ss -tulpn 2>/dev/null | grep -E "LISTEN|UNCONN" || true)
     if [ -n "$listeners" ]; then
@@ -323,7 +455,15 @@ scan_threats() {
         increment_pass
     fi
 
-    subheading "Persistence: Cron, Timers & Systemd"
+    # 3. Established Network Connections
+    outbound_conns=$(ss -tun state established 2>/dev/null | tail -n +2 || true)
+    outbound_cnt=$(echo "$outbound_conns" | grep -c . || true)
+    if [ "$outbound_cnt" -gt 0 ]; then
+        echo -e "  ${TAG_INFO} Active Established Connections: $outbound_cnt session(s)"
+    fi
+
+    # 4. Cron & Persistence
+    subheading "Persistence: Cron & Systemd Timers"
     user_crons=$(crontab -l 2>/dev/null || true)
     if [ -z "$user_crons" ]; then
         echo -e "  ${TAG_PASS} User crontab: Empty"
@@ -341,17 +481,34 @@ scan_threats() {
         increment_warn
     fi
 
-    failed_units=$(systemctl --user --failed --no-legend --no-pager 2>/dev/null || true)
-    if [ -z "$failed_units" ]; then
-        echo -e "  ${TAG_PASS} Systemd user units: No failed services"
+    sys_timers_cnt=$(systemctl list-timers --no-legend --no-pager 2>/dev/null | grep -c . || true)
+    user_timers_cnt=$(systemctl --user list-timers --no-legend --no-pager 2>/dev/null | grep -c . || true)
+    echo -e "  ${TAG_INFO} Active Timers: $sys_timers_cnt system timer(s), $user_timers_cnt user timer(s)"
+
+    # 5. Systemd Units Integrity
+    subheading "Systemd Units Integrity"
+    failed_user_units=$(systemctl --user --failed --no-legend --no-pager 2>/dev/null || true)
+    if [ -z "$failed_user_units" ]; then
+        echo -e "  ${TAG_PASS} User units: No failed services"
         increment_pass
     else
-        echo -e "  ${TAG_WARN} Failed systemd units:"
-        echo "$failed_units" | sed 's/^/      /'
+        echo -e "  ${TAG_WARN} Failed user systemd units:"
+        echo "$failed_user_units" | sed 's/^/      /'
         increment_warn
     fi
 
-    subheading "Process Integrity"
+    failed_sys_units=$(systemctl --failed --no-legend --no-pager 2>/dev/null || true)
+    if [ -z "$failed_sys_units" ]; then
+        echo -e "  ${TAG_PASS} System units: No failed services"
+        increment_pass
+    else
+        echo -e "  ${TAG_WARN} Failed system services:"
+        echo "$failed_sys_units" | sed 's/^/      /'
+        increment_warn
+    fi
+
+    # 6. Process Integrity
+    subheading "Process Integrity & Antivirus"
     tmp_procs=$(ls -l /proc/*/exe 2>/dev/null | grep -E "/tmp/|/dev/shm/|/var/tmp/" || true)
     if [ -z "$tmp_procs" ]; then
         echo -e "  ${TAG_PASS} No processes executing from /tmp or /dev/shm"
@@ -371,137 +528,330 @@ scan_threats() {
 }
 
 # ==============================================================================
-# SECTION 6: FLATPAK AUDIT
+# SECTION 6: DEVELOPER TOOLCHAINS & ENVIRONMENT
 # ==============================================================================
-scan_flatpaks() {
-    header "6. FLATPAK SECURITY AUDIT"
+scan_dev_env() {
+    header "6. DEVELOPER TOOLCHAINS & ENVIRONMENT"
 
-    if ! command -v flatpak >/dev/null 2>&1; then
-        echo -e "  ${TAG_INFO} Flatpak not installed — section skipped"
-        return
+    # 1. Mise Runtime Manager
+    subheading "Mise Runtime Manager"
+    if command -v mise >/dev/null 2>&1; then
+        mise_ver=$(mise --version 2>/dev/null | awk '{print $1}')
+        echo -e "  ${TAG_PASS} mise: Installed (v${mise_ver:-active})"
+        increment_pass
+        
+        tools=$(mise ls 2>/dev/null | grep -v "^Tool" || true)
+        if [ -n "$tools" ]; then
+            echo -e "  ${TAG_INFO} Managed Tools:"
+            echo "$tools" | awk '{printf "      • %-10s %-12s (%s)\n", $1, $2, $3}'
+        fi
+    else
+        echo -e "  ${TAG_INFO} mise: Not installed"
     fi
 
-    subheading "Flatpak Remotes"
-    remotes=$(flatpak remotes 2>/dev/null || true)
-    if [ -z "$remotes" ]; then
-        echo -e "  ${TAG_INFO} No remotes configured"
-    else
-        while IFS= read -r remote_line; do
-            [[ "$remote_line" =~ ^Name ]] && continue
-            [[ -z "$remote_line" ]] && continue
-            rname=$(echo "$remote_line" | awk '{print $1}')
-            if [ "$rname" = "flathub" ]; then
-                echo -e "  ${TAG_PASS} Remote: $rname (Official Flathub — trusted)"
+    # 2. GitHub & Cloud CLI Auth
+    subheading "CLI Authentication Status"
+    if command -v gh >/dev/null 2>&1; then
+        gh_user=$(gh auth status 2>&1 | sed -n 's/.*account \([^ ]*\).*/\1/p' | head -n 1)
+        if [ -n "$gh_user" ]; then
+            echo -e "  ${TAG_PASS} GitHub CLI (gh): Logged in as ${BOLD}${gh_user}${RESET}"
+            increment_pass
+        else
+            echo -e "  ${TAG_INFO} GitHub CLI (gh): Not authenticated"
+        fi
+    fi
+
+    if command -v gcloud >/dev/null 2>&1; then
+        gcloud_acc=$(gcloud auth list --filter=status:ACTIVE --format="value(account)" 2>/dev/null || true)
+        if [ -n "$gcloud_acc" ]; then
+            echo -e "  ${TAG_PASS} Google Cloud SDK (gcloud): Active account ${BOLD}${gcloud_acc}${RESET}"
+            increment_pass
+        else
+            echo -e "  ${TAG_INFO} Google Cloud SDK (gcloud): No active account logged in"
+        fi
+    fi
+
+    # 3. Android SDK & Studio
+    subheading "Android Development Environment"
+    if [ -d "$HOME/Android" ] || [ -d "$HOME/.android" ]; then
+        echo -e "  ${TAG_PASS} Android Environment: Detected in $HOME"
+        increment_pass
+        if [ -f "$HOME/.emulator_console_auth_token" ]; then
+            token_mode=$(stat -c "%a" "$HOME/.emulator_console_auth_token" 2>/dev/null || echo "000")
+            if [ "$token_mode" = "600" ] || [ "$token_mode" = "400" ]; then
+                echo -e "  ${TAG_PASS} ~/.emulator_console_auth_token: Mode $token_mode (Secure)"
                 increment_pass
             else
-                echo -e "  ${TAG_WARN} Remote: $rname (Non-Flathub — verify trust)"
+                echo -e "  ${TAG_WARN} ~/.emulator_console_auth_token: Mode $token_mode (Should be 600)"
                 increment_warn
             fi
-        done <<< "$remotes"
-    fi
-
-    subheading "Installed Flatpak Applications"
-    apps=$(flatpak list --app --columns=application,name,version,origin 2>/dev/null || true)
-    if [ -z "$apps" ]; then
-        echo -e "  ${TAG_INFO} No Flatpak applications installed"
-    else
-        app_count=$(echo "$apps" | grep -c . || true)
-        echo -e "  ${TAG_INFO} $app_count installed app(s):"
-        echo "$apps" | sed 's/^/      /'
-    fi
-
-    subheading "Flatpak Updates"
-    fp_updates=$(flatpak remote-ls --updates 2>/dev/null || true)
-    if [ -z "$fp_updates" ]; then
-        echo -e "  ${TAG_PASS} All Flatpak apps and runtimes up to date"
-        increment_pass
-    else
-        upd_cnt=$(echo "$fp_updates" | grep -c . || true)
-        echo -e "  ${TAG_UPDATE} $upd_cnt Flatpak update(s) available:"
-        echo "$fp_updates" | awk '{print $1, $2, $3}' | head -n 8 | sed 's/^/      /'
-        echo -e "      Run: ${CYAN}flatpak update${RESET}"
-        increment_warn
-    fi
-
-    subheading "Flatpak App Permissions"
-    while IFS= read -r app_line; do
-        [[ -z "$app_line" ]] && continue
-        app_id=$(echo "$app_line" | awk '{print $1}')
-        app_name=$(echo "$app_line" | awk '{print $2}')
-        perms=$(flatpak info --show-permissions "$app_id" 2>/dev/null || true)
-
-        dangerous_perms=""
-        echo "$perms" | grep -qi "filesystems=host" && dangerous_perms="${dangerous_perms} host-fs"
-        echo "$perms" | grep -qi "sockets=system-bus" && dangerous_perms="${dangerous_perms} system-dbus"
-        echo "$perms" | grep -qi "devices=all" && dangerous_perms="${dangerous_perms} all-devices"
-
-        if [ -n "$dangerous_perms" ]; then
-            echo -e "  ${TAG_WARN} ${BOLD}$app_id${RESET} ($app_name): Broad permissions:${YELLOW}$dangerous_perms${RESET}"
-            increment_warn
-        else
-            echo -e "  ${TAG_PASS} ${BOLD}$app_id${RESET} ($app_name): Permissions reasonable"
-            increment_pass
         fi
-    done <<< "$(flatpak list --app --columns=application,name 2>/dev/null | grep -v "^$" || true)"
+    fi
 }
 
 # ==============================================================================
-# SECTION 7: APPIMAGE AUDIT
+# SECTION 7: SECRETS, CREDENTIALS & HISTORY HYGIENE
 # ==============================================================================
-scan_appimages() {
-    header "7. APPIMAGE SECURITY AUDIT"
+scan_secrets_hygiene() {
+    header "7. SECRETS, CREDENTIALS & HISTORY HYGIENE"
 
-    appimages=$(find "$HOME/AppImages" "$HOME" /opt -maxdepth 4 -type f \
-        \( -iname "*.AppImage" -o -iname "*.appimage" \) 2>/dev/null | sort -u)
+    # 1. Shell History Secret Leak Scan
+    subheading "Shell History Sensitive Token Audit"
+    local history_files=("$HOME/.zsh_history" "$HOME/.bash_history")
+    local leak_found=false
 
-    if [ -z "$appimages" ]; then
-        echo -e "  ${TAG_INFO} No AppImages found"
-        return
-    fi
-
-    ai_count=$(echo "$appimages" | grep -c .)
-    echo -e "  ${TAG_INFO} Found $ai_count AppImage(s)"
-    echo -e "  ${DIM}Note: AppImages are unsandboxed — verify source manually${RESET}"
-
-    for ai in $appimages; do
-        [ -f "$ai" ] || continue
-        ai_name=$(basename "$ai")
-        ai_size=$(du -sh "$ai" 2>/dev/null | awk '{print $1}')
-        ai_perm=$(stat -c "%a" "$ai" 2>/dev/null || echo "?")
-        ai_owner=$(stat -c "%U" "$ai" 2>/dev/null || echo "?")
-        ai_sha=$(sha256sum "$ai" 2>/dev/null | awk '{print $1}' || echo "?")
-        ai_mtime=$(stat -c "%y" "$ai" 2>/dev/null | cut -d' ' -f1 || echo "?")
-
-        echo -e "\n  ${BOLD}${CYAN}◆ AppImage:${RESET} ${BOLD}$ai_name${RESET}"
-        echo -e "    Path    : $ai"
-        echo -e "    Size    : $ai_size  |  Owner: $ai_owner  |  Mode: $ai_perm  |  Modified: $ai_mtime"
-        echo -e "    SHA-256 : $ai_sha"
-
-        if [ "$ai_perm" = "777" ]; then
-            echo -e "    ${TAG_WARN} World-writable executable — run: chmod 755 $ai"
-            increment_warn
-        else
-            echo -e "    ${TAG_PASS} Permissions: $ai_perm"
-            increment_pass
-        fi
-
-        if [ "$ai_owner" = "$USER" ] || [ "$ai_owner" = "root" ]; then
-            echo -e "    ${TAG_PASS} Owner: $ai_owner"
-            increment_pass
-        else
-            echo -e "    ${TAG_WARN} Owner: $ai_owner (unexpected)"
+    for hf in "${history_files[@]}"; do
+        [ -f "$hf" ] || continue
+        leaks=$(grep -nEi "(ghp_[A-Za-z0-9]{30,}|gho_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AIza[0-9A-Za-z-_]{35}|sk-ant-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|export .*PASS=|export .*SECRET=)" "$hf" 2>/dev/null || true)
+        if [ -n "$leaks" ]; then
+            echo -e "  ${TAG_WARN} Potential secret leak in $(basename "$hf"):"
+            echo "$leaks" | head -n 3 | sed 's/^/      /'
+            leak_found=true
             increment_warn
         fi
     done
 
-    echo -e "\n  ${TAG_INFO} Store these SHA-256 hashes to detect tampering on future scans"
+    if [ "$leak_found" = false ]; then
+        echo -e "  ${TAG_PASS} Shell history files (~/.zsh_history, ~/.bash_history): No exposed API tokens"
+        increment_pass
+    fi
+
+    # 2. CLI Credential Files Permission Audit
+    subheading "CLI Credential Files Permission Audit"
+    local cred_files=(
+        "$HOME/.config/gh/hosts.yml"
+        "$HOME/.config/gcloud/credentials.db"
+        "$HOME/.emulator_console_auth_token"
+    )
+
+    for cf in "${cred_files[@]}"; do
+        [ -f "$cf" ] || continue
+        cf_mode=$(stat -c "%a" "$cf" 2>/dev/null || echo "000")
+        cf_base=$(basename "$cf")
+        if [ "$cf_mode" = "600" ] || [ "$cf_mode" = "400" ]; then
+            echo -e "  ${TAG_PASS} $cf_base: Mode $cf_mode (Restricted to user)"
+            increment_pass
+        else
+            echo -e "  ${TAG_WARN} $cf_base: Mode $cf_mode (Should be 600)"
+            increment_warn
+        fi
+    done
+
+    # 3. AI Agent Config Directories
+    for d in "$HOME/.gemini" "$HOME/.claude"; do
+        if [ -d "$d" ]; then
+            d_mode=$(stat -c "%a" "$d" 2>/dev/null || echo "000")
+            d_name=$(basename "$d")
+            if [ "$d_mode" = "700" ]; then
+                echo -e "  ${TAG_PASS} Agent directory $d_name: Mode $d_mode"
+                increment_pass
+            else
+                echo -e "  ${TAG_INFO} Agent directory $d_name: Mode $d_mode"
+            fi
+        fi
+    done
 }
 
 # ==============================================================================
-# SECTION 8: OMARCHY BASE CONFIGURATION & SYSTEM INTEGRITY
+# SECTION 8: DESKTOP ENVIRONMENT, LAUNCHERS & SHORTCUTS
 # ==============================================================================
-scan_omarchy_config() {
-    header "8. OMARCHY CONFIGURATION & SYSTEM INTEGRITY"
+scan_desktop_hygiene() {
+    header "8. DESKTOP ENVIRONMENT, LAUNCHERS & SHORTCUTS"
+
+    # 1. Broken Symlinks Audit
+    subheading "Broken Symlinks Audit"
+    broken_links=$(find "$HOME/.local/bin" "$HOME/AppImages" -xtype l 2>/dev/null || true)
+    if [ -z "$broken_links" ]; then
+        echo -e "  ${TAG_PASS} No broken symlinks in ~/.local/bin or ~/AppImages"
+        increment_pass
+    else
+        echo -e "  ${TAG_WARN} Broken symlinks found:"
+        echo "$broken_links" | sed 's/^/      /'
+        increment_warn
+    fi
+
+    # 2. Desktop Application Entries (.desktop files)
+    subheading "Desktop Application Launchers (~/.local/share/applications)"
+    local app_dir="$HOME/.local/share/applications"
+    if [ -d "$app_dir" ]; then
+        local orphan_desktop=""
+        local valid_desktop_cnt=0
+        for df in "$app_dir"/*.desktop; do
+            [ -f "$df" ] || continue
+            raw_exec=$(grep -E "^Exec=" "$df" 2>/dev/null | head -n 1 | cut -d= -f2-)
+            [ -z "$raw_exec" ] && continue
+            cmd=$(echo "$raw_exec" | awk '{print $1}' | tr -d '"'"'")
+            
+            if [[ "$cmd" == /* ]]; then
+                if [ -e "$cmd" ]; then
+                    valid_desktop_cnt=$((valid_desktop_cnt+1))
+                else
+                    orphan_desktop="${orphan_desktop}\n      $(basename "$df") -> Missing executable: $cmd"
+                fi
+            else
+                if command -v "$cmd" >/dev/null 2>&1; then
+                    valid_desktop_cnt=$((valid_desktop_cnt+1))
+                else
+                    orphan_desktop="${orphan_desktop}\n      $(basename "$df") -> Missing command: $cmd"
+                fi
+            fi
+        done
+
+        if [ -z "$orphan_desktop" ]; then
+            echo -e "  ${TAG_PASS} All $valid_desktop_cnt user .desktop launchers have valid executables"
+            increment_pass
+        else
+            echo -e "  ${TAG_WARN} Orphaned .desktop launchers detected:"
+            echo -e "$orphan_desktop"
+            increment_warn
+        fi
+    fi
+
+    # 3. Browser Wayland Flags
+    subheading "Wayland Flags & Hardware Acceleration"
+    if [ -f "$HOME/.config/chromium-flags.conf" ] || [ -f "$HOME/.config/brave-origin-flags.conf" ]; then
+        echo -e "  ${TAG_PASS} Custom browser flags configured (chromium/brave)"
+        increment_pass
+    fi
+}
+
+# ==============================================================================
+# SECTION 9: BACKUPS & DISASTER RECOVERY
+# ==============================================================================
+scan_backups() {
+    header "9. BACKUPS & DISASTER RECOVERY (Time Machine & Restic)"
+
+    if command -v restic >/dev/null 2>&1; then
+        restic_ver=$(restic version 2>/dev/null | awk '{print $2}')
+        echo -e "  ${TAG_PASS} Restic: Installed (v${restic_ver:-active})"
+        increment_pass
+    else
+        echo -e "  ${TAG_INFO} Restic: Not installed"
+    fi
+
+    # Inspect omarchy-time-machine services
+    local tm_services
+    tm_services=$(systemctl --user list-units --type=service --all "omarchy-time-machine@*.service" --no-legend --full --plain 2>/dev/null || true)
+    if [ -n "$tm_services" ]; then
+        while IFS= read -r svc_line; do
+            [ -z "$svc_line" ] && continue
+            svc_name=$(echo "$svc_line" | awk '{print $1}')
+            svc_state=$(echo "$svc_line" | awk '{print $3}')
+            
+            if [ "$svc_state" = "failed" ]; then
+                echo -e "  ${TAG_WARN} Service ${BOLD}$svc_name${RESET}: failed"
+                err_log=$(journalctl --user -u "$svc_name" -n 10 --no-pager 2>/dev/null | grep -iE "Error:|error:" | tail -n 1 || true)
+                [ -n "$err_log" ] && echo -e "      ${YELLOW}Reason:${RESET} ${err_log#*]: }"
+                increment_warn
+            else
+                echo -e "  ${TAG_PASS} Service ${BOLD}$svc_name${RESET}: $svc_state"
+                increment_pass
+            fi
+        done <<< "$tm_services"
+    else
+        echo -e "  ${TAG_INFO} No active omarchy-time-machine backup units configured"
+    fi
+
+    if [ -d "$HOME/.config/omarchy-time-machine" ]; then
+        keys_found=$(ls "$HOME/.config/omarchy-time-machine/"*.key 2>/dev/null | grep -c . || true)
+        echo -e "  ${TAG_INFO} Backup config directory present (${keys_found} repository key(s) configured)"
+    fi
+}
+
+# ==============================================================================
+# SECTION 10: FLATPAK & APPIMAGE AUDIT
+# ==============================================================================
+scan_packages_security() {
+    header "10. FLATPAK & APPIMAGE SECURITY AUDIT"
+
+    # --- Flatpaks ---
+    if command -v flatpak >/dev/null 2>&1; then
+        subheading "Flatpak Remotes & Applications"
+        remotes=$(flatpak remotes 2>/dev/null || true)
+        if echo "$remotes" | grep -q "flathub"; then
+            echo -e "  ${TAG_PASS} Remote: flathub (Official Flathub — trusted)"
+            increment_pass
+        fi
+
+        fp_updates=$(flatpak remote-ls --updates 2>/dev/null || true)
+        if [ -z "$fp_updates" ]; then
+            echo -e "  ${TAG_PASS} All Flatpak apps and runtimes up to date"
+            increment_pass
+        else
+            upd_cnt=$(echo "$fp_updates" | grep -c . || true)
+            echo -e "  ${TAG_UPDATE} $upd_cnt Flatpak update(s) available (Run: flatpak update)"
+            increment_warn
+        fi
+
+        while IFS= read -r app_line; do
+            [[ -z "$app_line" ]] && continue
+            app_id=$(echo "$app_line" | awk '{print $1}')
+            app_name=$(echo "$app_line" | awk '{print $2}')
+            perms=$(flatpak info --show-permissions "$app_id" 2>/dev/null || true)
+
+            dangerous_perms=""
+            echo "$perms" | grep -qi "filesystems=host" && dangerous_perms="${dangerous_perms} host-fs"
+            echo "$perms" | grep -qi "sockets=system-bus" && dangerous_perms="${dangerous_perms} system-dbus"
+            echo "$perms" | grep -qi "devices=all" && dangerous_perms="${dangerous_perms} all-devices"
+
+            if [ -n "$dangerous_perms" ]; then
+                echo -e "  ${TAG_WARN} ${BOLD}$app_id${RESET} ($app_name): Broad permissions:${YELLOW}$dangerous_perms${RESET}"
+                increment_warn
+            else
+                echo -e "  ${TAG_PASS} ${BOLD}$app_id${RESET} ($app_name): Permissions reasonable"
+                increment_pass
+            fi
+        done <<< "$(flatpak list --app --columns=application,name 2>/dev/null | grep -v "^$" || true)"
+    fi
+
+    # --- AppImages ---
+    subheading "AppImage Files & Integrity"
+    appimages=$(find "$HOME/AppImages" "$HOME" /opt -maxdepth 4 -type f \
+        \( -iname "*.AppImage" -o -iname "*.appimage" \) 2>/dev/null | sort -u)
+
+    if [ -n "$appimages" ]; then
+        ai_count=$(echo "$appimages" | grep -c .)
+        echo -e "  ${TAG_INFO} Found $ai_count AppImage(s)"
+        for ai in $appimages; do
+            [ -f "$ai" ] || continue
+            ai_name=$(basename "$ai")
+            ai_size=$(du -sh "$ai" 2>/dev/null | awk '{print $1}')
+            ai_perm=$(stat -c "%a" "$ai" 2>/dev/null || echo "?")
+            ai_owner=$(stat -c "%U" "$ai" 2>/dev/null || echo "?")
+            ai_sha=$(sha256sum "$ai" 2>/dev/null | awk '{print $1}' || echo "?")
+            ai_mtime=$(stat -c "%y" "$ai" 2>/dev/null | cut -d' ' -f1 || echo "?")
+
+            echo -e "\n  ${BOLD}${CYAN}◆ AppImage:${RESET} ${BOLD}$ai_name${RESET}"
+            echo -e "    Path    : $ai"
+            echo -e "    Size    : $ai_size  |  Owner: $ai_owner  |  Mode: $ai_perm  |  Modified: $ai_mtime"
+            echo -e "    SHA-256 : $ai_sha"
+
+            if [ "$ai_perm" = "777" ]; then
+                echo -e "    ${TAG_WARN} World-writable executable — run: chmod 755 $ai"
+                increment_warn
+            else
+                echo -e "    ${TAG_PASS} Permissions: $ai_perm"
+                increment_pass
+            fi
+
+            if [ "$ai_owner" = "$USER" ] || [ "$ai_owner" = "root" ]; then
+                echo -e "    ${TAG_PASS} Owner: $ai_owner"
+                increment_pass
+            else
+                echo -e "    ${TAG_WARN} Owner: $ai_owner (unexpected)"
+                increment_warn
+            fi
+        done
+    else
+        echo -e "  ${TAG_INFO} No AppImages found"
+    fi
+}
+
+# ==============================================================================
+# SECTION 11: OMARCHY BASE CONFIGURATION & PLUGINS SYNC
+# ==============================================================================
+scan_omarchy_and_plugins() {
+    header "11. OMARCHY DESKTOP CONFIGURATION & PLUGINS INTEGRITY"
 
     # 1. Base files comparison vs /usr/share/omarchy/config
     subheading "Hyprland Configuration vs Omarchy Defaults"
@@ -514,7 +864,6 @@ scan_omarchy_config() {
                     echo -e "  ${TAG_PASS} ~/.config/hypr/$f: Matches base install default"
                     increment_pass
                 else
-                    # Check for suspicious / rogue external includes (e.g. hyprmoncfg)
                     if [ "$f" = "hyprland.lua" ] && grep -Eq "dofile\(.*hyprmoncfg" "$HOME/.config/hypr/hyprland.lua" 2>/dev/null; then
                         echo -e "  ${TAG_FAIL} ~/.config/hypr/hyprland.lua: Contains external hyprmoncfg override dofile!"
                         increment_fail
@@ -543,8 +892,6 @@ scan_omarchy_config() {
             echo "$hypr_errors" | sed 's/^/      /'
             increment_fail
         fi
-    else
-        echo -e "  ${TAG_INFO} hyprctl not available (not running Hyprland)"
     fi
 
     # 3. Monitor scaling consistency
@@ -568,145 +915,61 @@ scan_omarchy_config() {
         fi
     fi
 
-    # 4. Omarchy Shell & Plugin Registration Integrity
-    subheading "Omarchy Shell & Plugin Registration Integrity"
+    # 4. Plugins Registration & Upstream Git Sync
+    subheading "Plugins Registration & GitHub Upstream Sync"
     local shell_json="$HOME/.config/omarchy/shell.json"
     if [ -f "$shell_json" ] && command -v jq >/dev/null 2>&1; then
         local registered_plugins
         registered_plugins=$(jq -r '.plugins[].id // empty' "$shell_json" 2>/dev/null || true)
-        
-        local missing_plugins=0
         for pl in $registered_plugins; do
             if [ ! -d "$HOME/.config/omarchy/plugins/$pl" ] && [ ! -d "/usr/share/omarchy/shell/plugins/$pl" ]; then
                 echo -e "  ${TAG_FAIL} shell.json references missing plugin: ${BOLD}${pl}${RESET}"
-                missing_plugins=$((missing_plugins+1))
                 increment_fail
             fi
         done
-        if [ "$missing_plugins" -eq 0 ]; then
-            echo -e "  ${TAG_PASS} All plugins registered in shell.json exist on disk"
-            increment_pass
-        fi
     fi
-
-    # 5. Conflicting Display Daemons
-    subheading "Conflicting Display Daemons Audit"
-    if systemctl --user is-active hyprmoncfgd.service >/dev/null 2>&1; then
-        echo -e "  ${TAG_FAIL} hyprmoncfgd.service is active and will override Omarchy display scaling!"
-        increment_fail
-    elif [ -f "$HOME/.config/hypr/hyprmoncfg-monitors.lua" ]; then
-        echo -e "  ${TAG_WARN} Orphaned ~/.config/hypr/hyprmoncfg-monitors.lua found"
-        increment_warn
-    else
-        echo -e "  ${TAG_PASS} No conflicting display daemons (hyprmoncfgd inactive/uninstalled)"
-        increment_pass
-    fi
-
-    # 6. Theme and System Hooks Integrity
-    subheading "Omarchy System & Theme Hooks"
-    local hooks_dir="$HOME/.config/omarchy/hooks"
-    if [ -d "$hooks_dir" ]; then
-        local hook_files
-        hook_files=$(find "$hooks_dir" -type f -not -name "*.bak*" -not -name "*.sample*" 2>/dev/null || true)
-        for h in $hook_files; do
-            local hname
-            hname=$(basename "$h")
-            if [ -x "$h" ]; then
-                echo -e "  ${TAG_PASS} Hook '$hname': Executable"
-                increment_pass
-            else
-                echo -e "  ${TAG_WARN} Hook '$hname': Not marked executable (+x missing)"
-                increment_warn
-            fi
-        done
-    else
-        echo -e "  ${TAG_PASS} Hooks directory: Standard"
-        increment_pass
-    fi
-}
-
-# ==============================================================================
-# SECTION 9: OMARCHY PLUGINS & GITHUB UPSTREAM SYNC
-# ==============================================================================
-scan_plugins() {
-    header "9. OMARCHY PLUGINS & GITHUB UPSTREAM SYNC"
 
     plugin_dir="$HOME/.config/omarchy/plugins"
-    if [ ! -d "$plugin_dir" ]; then
-        echo -e "  ${TAG_INFO} Plugin directory not found"
-        return
-    fi
+    if [ -d "$plugin_dir" ]; then
+        for p in "$plugin_dir"/*; do
+            [ -d "$p" ] || continue
+            pname=$(basename "$p")
+            [ -d "$p/.git" ] || continue
 
-    plugins=("$plugin_dir"/*)
-    if [ ${#plugins[@]} -eq 0 ] || [ ! -e "${plugins[0]}" ]; then
-        echo -e "  ${TAG_INFO} No plugins installed"
-        return
-    fi
+            origin_url=$(git -C "$p" remote get-url origin 2>/dev/null || true)
+            branch=$(git -C "$p" branch --show-current 2>/dev/null || echo "detached")
+            short_commit=$(git -C "$p" rev-parse --short HEAD 2>/dev/null || echo "?")
+            dirty=$(git -C "$p" status --porcelain 2>/dev/null || true)
 
-    echo -e "  Found ${BOLD}${#plugins[@]}${RESET} plugin(s) — checking GitHub sync..."
-
-    for p in "${plugins[@]}"; do
-        [ -d "$p" ] || continue
-        pname=$(basename "$p")
-        echo -e "\n  ${BOLD}${CYAN}◆${RESET} ${BOLD}$pname${RESET}"
-
-        if [ ! -d "$p/.git" ]; then
-            echo -e "    ${TAG_INFO} Not a git repository"
-            continue
-        fi
-
-        origin_url=$(git -C "$p" remote get-url origin 2>/dev/null || true)
-        fork_url=$(git -C "$p" remote get-url fork 2>/dev/null || true)
-        branch=$(git -C "$p" branch --show-current 2>/dev/null || echo "detached")
-        short_commit=$(git -C "$p" rev-parse --short HEAD 2>/dev/null || echo "?")
-        commit_msg=$(git -C "$p" log -1 --pretty=format:"%s (%cr)" 2>/dev/null || true)
-        dirty=$(git -C "$p" status --porcelain 2>/dev/null || true)
-
-        echo -e "    ${DIM}Source :${RESET} ${origin_url:-None}"
-        [ -n "$fork_url" ] && echo -e "    ${DIM}Fork   :${RESET} $fork_url"
-        echo -e "    ${DIM}Head   :${RESET} $branch @ $short_commit — \"$commit_msg\""
-
-        if [ -n "$dirty" ]; then
-            echo -e "    ${TAG_WARN} Working tree: DIRTY"
-            echo "$dirty" | head -n 3 | sed 's/^/        /'
-            increment_warn
-        else
-            echo -e "    ${TAG_PASS} Working tree: Clean"
-            increment_pass
-        fi
-
-        check_remote="${origin_url:-$fork_url}"
-        if [ -n "$check_remote" ] && [ "$branch" != "detached" ]; then
-            remote_head=$(git ls-remote "$check_remote" "refs/heads/$branch" 2>/dev/null | awk '{print $1}' || true)
-            local_head=$(git -C "$p" rev-parse HEAD 2>/dev/null || true)
-
-            if [ -z "$remote_head" ]; then
-                echo -e "    ${TAG_INFO} Remote branch '$branch' not found — local or fork branch"
-                increment_pass
-            elif [ "$remote_head" = "$local_head" ]; then
-                echo -e "    ${TAG_PASS} Upstream: Up to date with origin/$branch"
-                increment_pass
-            else
-                echo -e "    ${TAG_UPDATE} Upstream: Update available"
-                echo -e "        Local  : $short_commit"
-                echo -e "        Remote : ${remote_head:0:7}"
-                echo -e "        Update : git -C $p pull"
+            echo -e "\n  ${BOLD}${CYAN}◆ Plugin:${RESET} ${BOLD}$pname${RESET} (${branch}@${short_commit})"
+            if [ -n "$dirty" ]; then
+                echo -e "    ${TAG_WARN} Working tree: DIRTY"
                 increment_warn
+            else
+                echo -e "    ${TAG_PASS} Working tree: Clean"
+                increment_pass
             fi
-        fi
-    done
+
+            if [ -n "$origin_url" ] && [ "$branch" != "detached" ]; then
+                remote_head=$(git ls-remote "$origin_url" "refs/heads/$branch" 2>/dev/null | awk '{print $1}' || true)
+                local_head=$(git -C "$p" rev-parse HEAD 2>/dev/null || true)
+                if [ -n "$remote_head" ] && [ "$remote_head" != "$local_head" ]; then
+                    echo -e "    ${TAG_UPDATE} Upstream update available (git -C $p pull)"
+                    increment_warn
+                else
+                    echo -e "    ${TAG_PASS} Upstream: Up to date"
+                    increment_pass
+                fi
+            fi
+        done
+    fi
 }
 
 # ==============================================================================
-# ==============================================================================
-# SECTION 10: AI-POWERED DEEP AUDIT (agy CLI — Gemini 3.7 Flash High)
-# ==============================================================================
-# Strategy: pass short directive prompts + --dangerously-skip-permissions so that
-# agy uses its OWN tools (run_command, read_file, search_web) to gather context.
-# This avoids passing a massive shell-built context blob that trips model output errors.
+# SECTION 12: AI-POWERED DEEP AUDIT (agy CLI — Formatted with glow)
 # ==============================================================================
 scan_ai_audit() {
-    header "10. AI-POWERED DEEP AUDIT (Gemini 3.7 Flash High via agy)"
+    header "12. AI-POWERED DEEP AUDIT (Gemini via agy CLI & glow)"
 
     if ! command -v agy >/dev/null 2>&1; then
         echo -e "  ${TAG_WARN} agy CLI not found — AI audit unavailable"
@@ -715,17 +978,14 @@ scan_ai_audit() {
         return
     fi
 
-    echo -e "  ${TAG_AI} Model: Gemini 3.7 Flash (High) — read-only, non-destructive"
-    echo -e "  ${DIM}agy gathers its own context per sub-audit using built-in tools.${RESET}"
+    echo -e "  ${TAG_AI} Model: Gemini 3.7 Flash — read-only, contextual security evaluation"
+    echo -e "  ${DIM}Renderer: $(command -v glow >/dev/null 2>&1 && echo 'glow (rich markdown formatting)' || echo 'plain terminal')${RESET}"
     echo -e "  ${DIM}Three focused audits: Plugins → Flatpaks → AppImages${RESET}\n"
 
-    # Helper: run one agy sub-audit with a short directive prompt.
-    # agy collects its own data via tools; we only pass a concise task description.
-    # --dangerously-skip-permissions lets agy use read/shell/web tools without prompting.
     _agy_sub() {
         local label="$1"
         local prompt="$2"
-        local out err_out
+        local out
         echo -e "  ${BOLD}${WHITE}▶ $label${RESET}"
         echo -e "  ${DIM}Querying Gemini...${RESET}"
         out=$(agy \
@@ -739,14 +999,13 @@ scan_ai_audit() {
             echo "$out" | head -n 3 | sed 's/^/    /'
             increment_warn
         else
-            echo "$out" | sed 's/^/  /'
+            echo "$out" | format_markdown
             echo ""
             increment_pass
         fi
     }
 
     # ── SUB-AUDIT 1: PLUGINS ─────────────────────────────────────────────────
-    # Collect just the plugin IDs and GitHub URLs (tiny — no context bloat)
     plugin_lines=""
     plugin_dir="$HOME/.config/omarchy/plugins"
     if [ -d "$plugin_dir" ]; then
@@ -793,7 +1052,6 @@ For each one: look up the official GitHub releases page or download page for tha
     echo -e "  ${DIM}AI audit complete. Results are advisory — verify critical findings manually.${RESET}"
 }
 
-
 # ==============================================================================
 # SUMMARY
 # ==============================================================================
@@ -818,29 +1076,31 @@ summary() {
 # HELP
 # ==============================================================================
 print_help() {
-    echo -e "${BOLD}Omarchy System Scanner & Security Auditor${RESET} v5.0"
+    echo -e "${BOLD}Omarchy System Scanner & Security Auditor${RESET} v6.0"
     echo ""
     echo "Usage: omarchy-system-scan [OPTION]"
     echo ""
-    printf "  %-18s %s\n" "(no args)"      "Full scan — all 10 sections"
-    printf "  %-18s %s\n" "--all"          "Full scan — all 10 sections"
-    printf "  %-18s %s\n" "--online, -o"   "Section 1: Online & Mirror Connectivity"
-    printf "  %-18s %s\n" "--security, -s" "Section 2: Security & File Robustness"
-    printf "  %-18s %s\n" "--hygiene, -h"  "Section 3: Disk Hygiene & Temp Files"
+    printf "  %-18s %s\n" "(no args)"      "Full scan — all 12 sections"
+    printf "  %-18s %s\n" "--all"          "Full scan — all 12 sections"
+    printf "  %-18s %s\n" "--online, -o"   "Section 1: Online, DNS & Mirror Connectivity"
+    printf "  %-18s %s\n" "--security, -s" "Section 2: Security, Kernel & File Robustness"
+    printf "  %-18s %s\n" "--hygiene, -h"  "Section 3: Disk Hygiene & Build Caches"
     printf "  %-18s %s\n" "--firmware, -f" "Section 4: Firmware & Hardware"
-    printf "  %-18s %s\n" "--threats, -t"  "Section 5: Threat & Persistence Indicators"
-    printf "  %-18s %s\n" "--flatpak, -l"  "Section 6: Flatpak Audit"
-    printf "  %-18s %s\n" "--appimage, -a" "Section 7: AppImage Audit"
-    printf "  %-18s %s\n" "--omarchy, -O"  "Section 8: Omarchy Base Configuration & System Integrity"
-    printf "  %-18s %s\n" "--plugins, -p"  "Section 9: Plugin GitHub Upstream Sync"
-    printf "  %-18s %s\n" "--ai-audit, -A" "Section 10: AI-powered audit via agy (Gemini 3.7 Flash)"
+    printf "  %-18s %s\n" "--threats, -t"  "Section 5: Threat, Network Exposure & Persistence"
+    printf "  %-18s %s\n" "--dev, -d"      "Section 6: Developer Toolchains & Environment"
+    printf "  %-18s %s\n" "--secrets, -S"  "Section 7: Secrets, Credentials & History Hygiene"
+    printf "  %-18s %s\n" "--desktop, -D"  "Section 8: Desktop Environment, Launchers & Symlinks"
+    printf "  %-18s %s\n" "--backup, -b"   "Section 9: Backups & Time Machine Recovery"
+    printf "  %-18s %s\n" "--packages, -k" "Section 10: Flatpak & AppImage Security Audit"
+    printf "  %-18s %s\n" "--omarchy, -O"  "Section 11: Omarchy Desktop Configuration & Plugins"
+    printf "  %-18s %s\n" "--ai-audit, -A" "Section 12: AI-powered deep audit (rendered with glow)"
     printf "  %-18s %s\n" "--help"         "Show this help"
     echo ""
     echo "Examples:"
     echo "  omarchy-system-scan                   # Full scan"
-    echo "  omarchy-system-scan --omarchy         # Omarchy config & integrity check only"
-    echo "  omarchy-system-scan --ai-audit        # AI audit only"
-    echo "  omarchy-system-scan --plugins         # Plugin sync check only"
+    echo "  omarchy-system-scan --dev             # Developer toolchains & CLI auth"
+    echo "  omarchy-system-scan --secrets         # Shell history secrets & key permissions"
+    echo "  omarchy-system-scan --backup          # Time Machine & restic health"
     echo ""
 }
 
@@ -853,16 +1113,18 @@ case "${1:-all}" in
     --hygiene|-h)   scan_hygiene ;;
     --firmware|-f)  scan_firmware ;;
     --threats|-t)   scan_threats ;;
-    --flatpak|-l)   scan_flatpaks ;;
-    --appimage|-a)  scan_appimages ;;
-    --omarchy|-O)   scan_omarchy_config ;;
-    --plugins|-p)   scan_plugins ;;
+    --dev|-d)       scan_dev_env ;;
+    --secrets|-S)   scan_secrets_hygiene ;;
+    --desktop|-D)   scan_desktop_hygiene ;;
+    --backup|-b)    scan_backups ;;
+    --packages|-k)  scan_packages_security ;;
+    --omarchy|-O)   scan_omarchy_and_plugins ;;
     --ai-audit|-A)  scan_ai_audit ;;
     --help)         print_help ;;
     --all|all|*)
         echo -e "${BOLD}${MAGENTA}"
         echo "================================================================"
-        echo "      OMARCHY SYSTEM SCAN & SECURITY AUDITOR  v5.0              "
+        echo "      OMARCHY SYSTEM SCAN & SECURITY AUDITOR  v6.0              "
         echo "================================================================"
         echo -e "${RESET}Scan Time : $(date)"
         echo -e "Host      : $(hostname)  |  Kernel: $(uname -r)"
@@ -874,10 +1136,12 @@ case "${1:-all}" in
         scan_hygiene
         scan_firmware
         scan_threats
-        scan_flatpaks
-        scan_appimages
-        scan_omarchy_config
-        scan_plugins
+        scan_dev_env
+        scan_secrets_hygiene
+        scan_desktop_hygiene
+        scan_backups
+        scan_packages_security
+        scan_omarchy_and_plugins
         scan_ai_audit
         summary
         ;;
