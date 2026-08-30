@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Omarchy Quattro Deep System Scanner & Security Auditor  v4.0
+# Omarchy System Scanner & Security Auditor  v5.0
 # ==============================================================================
 # 1. Online Connectivity & Mirror Sync
 # 2. Security & File Robustness (SUID/SGID, permissions, LD_PRELOAD, hooks)
@@ -9,8 +9,9 @@
 # 5. Threat & Persistence Indicators (listeners, crons, systemd, processes)
 # 6. Flatpak Audit (apps, remotes, permissions, updates)
 # 7. AppImage Audit (permissions, integrity)
-# 8. Omarchy Plugins & GitHub Upstream Sync
-# 9. AI-Powered Deep Audit via agy CLI (Gemini 3.7 Flash High)
+# 8. Omarchy Base Configuration & System Integrity
+# 9. Omarchy Plugins & GitHub Upstream Sync
+# 10. AI-Powered Deep Audit via agy CLI (Gemini 3.7 Flash High)
 # ==============================================================================
 
 BOLD="\033[1m"
@@ -497,10 +498,138 @@ scan_appimages() {
 }
 
 # ==============================================================================
-# SECTION 8: OMARCHY PLUGINS & GITHUB UPSTREAM SYNC
+# SECTION 8: OMARCHY BASE CONFIGURATION & SYSTEM INTEGRITY
+# ==============================================================================
+scan_omarchy_config() {
+    header "8. OMARCHY CONFIGURATION & SYSTEM INTEGRITY"
+
+    # 1. Base files comparison vs /usr/share/omarchy/config
+    subheading "Hyprland Configuration vs Omarchy Defaults"
+    local base_config_dir="/usr/share/omarchy/config"
+    if [ -d "$base_config_dir" ]; then
+        local hypr_files=(autostart.lua bindings.lua hyprland.lua hyprsunset.conf input.lua looknfeel.lua monitors.lua xdph.conf)
+        for f in "${hypr_files[@]}"; do
+            if [ -f "$HOME/.config/hypr/$f" ]; then
+                if cmp -s "$base_config_dir/hypr/$f" "$HOME/.config/hypr/$f"; then
+                    echo -e "  ${TAG_PASS} ~/.config/hypr/$f: Matches base install default"
+                    increment_pass
+                else
+                    # Check for suspicious / rogue external includes (e.g. hyprmoncfg)
+                    if [ "$f" = "hyprland.lua" ] && grep -Eq "dofile\(.*hyprmoncfg" "$HOME/.config/hypr/hyprland.lua" 2>/dev/null; then
+                        echo -e "  ${TAG_FAIL} ~/.config/hypr/hyprland.lua: Contains external hyprmoncfg override dofile!"
+                        increment_fail
+                    else
+                        echo -e "  ${TAG_INFO} ~/.config/hypr/$f: User customized"
+                        increment_pass
+                    fi
+                fi
+            else
+                echo -e "  ${TAG_WARN} ~/.config/hypr/$f: Missing (run: omarchy refresh hyprland)"
+                increment_warn
+            fi
+        done
+    fi
+
+    # 2. Live Hyprland configuration syntax errors
+    subheading "Hyprland Configuration Syntax & Diagnostics"
+    if command -v hyprctl >/dev/null 2>&1; then
+        local hypr_errors
+        hypr_errors=$(hyprctl configerrors 2>&1 || true)
+        if [ "$hypr_errors" = "ok" ] || [ -z "$hypr_errors" ]; then
+            echo -e "  ${TAG_PASS} hyprctl configerrors: Clean (0 errors)"
+            increment_pass
+        else
+            echo -e "  ${TAG_FAIL} hyprctl configerrors reported issues:"
+            echo "$hypr_errors" | sed 's/^/      /'
+            increment_fail
+        fi
+    else
+        echo -e "  ${TAG_INFO} hyprctl not available (not running Hyprland)"
+    fi
+
+    # 3. Monitor scaling consistency
+    subheading "Monitor Scaling & Display Configuration"
+    local mon_lua="$HOME/.config/hypr/monitors.lua"
+    if [ -f "$mon_lua" ]; then
+        local configured_scale
+        configured_scale=$(grep -E '^[[:space:]]*local omarchy_monitor_scale = ' "$mon_lua" | awk -F '=' '{print $2}' | tr -d ' "' | tr -d "'" || echo "unknown")
+        local configured_gdk
+        configured_gdk=$(grep -E '^[[:space:]]*local omarchy_gdk_scale = ' "$mon_lua" | awk -F '=' '{print $2}' | tr -d ' "' | tr -d "'" || echo "unknown")
+        
+        echo -e "  ${TAG_INFO} Configured in monitors.lua: Scale = ${BOLD}${configured_scale}${RESET}, GDK_SCALE = ${BOLD}${configured_gdk}${RESET}"
+        
+        if command -v hyprctl >/dev/null 2>&1 && hyprctl monitors >/dev/null 2>&1; then
+            local active_scale
+            active_scale=$(hyprctl monitors -j 2>/dev/null | jq -r '.[] | select(.focused == true) | .scale' 2>/dev/null || echo "")
+            if [ -n "$active_scale" ]; then
+                echo -e "  ${TAG_PASS} Active Focused Monitor Scale in Hyprland: ${BOLD}${active_scale}${RESET}"
+                increment_pass
+            fi
+        fi
+    fi
+
+    # 4. Omarchy Shell & Plugin Registration Integrity
+    subheading "Omarchy Shell & Plugin Registration Integrity"
+    local shell_json="$HOME/.config/omarchy/shell.json"
+    if [ -f "$shell_json" ] && command -v jq >/dev/null 2>&1; then
+        local registered_plugins
+        registered_plugins=$(jq -r '.plugins[].id // empty' "$shell_json" 2>/dev/null || true)
+        
+        local missing_plugins=0
+        for pl in $registered_plugins; do
+            if [ ! -d "$HOME/.config/omarchy/plugins/$pl" ] && [ ! -d "/usr/share/omarchy/shell/plugins/$pl" ]; then
+                echo -e "  ${TAG_FAIL} shell.json references missing plugin: ${BOLD}${pl}${RESET}"
+                missing_plugins=$((missing_plugins+1))
+                increment_fail
+            fi
+        done
+        if [ "$missing_plugins" -eq 0 ]; then
+            echo -e "  ${TAG_PASS} All plugins registered in shell.json exist on disk"
+            increment_pass
+        fi
+    fi
+
+    # 5. Conflicting Display Daemons
+    subheading "Conflicting Display Daemons Audit"
+    if systemctl --user is-active hyprmoncfgd.service >/dev/null 2>&1; then
+        echo -e "  ${TAG_FAIL} hyprmoncfgd.service is active and will override Omarchy display scaling!"
+        increment_fail
+    elif [ -f "$HOME/.config/hypr/hyprmoncfg-monitors.lua" ]; then
+        echo -e "  ${TAG_WARN} Orphaned ~/.config/hypr/hyprmoncfg-monitors.lua found"
+        increment_warn
+    else
+        echo -e "  ${TAG_PASS} No conflicting display daemons (hyprmoncfgd inactive/uninstalled)"
+        increment_pass
+    fi
+
+    # 6. Theme and System Hooks Integrity
+    subheading "Omarchy System & Theme Hooks"
+    local hooks_dir="$HOME/.config/omarchy/hooks"
+    if [ -d "$hooks_dir" ]; then
+        local hook_files
+        hook_files=$(find "$hooks_dir" -type f -not -name "*.bak*" -not -name "*.sample*" 2>/dev/null || true)
+        for h in $hook_files; do
+            local hname
+            hname=$(basename "$h")
+            if [ -x "$h" ]; then
+                echo -e "  ${TAG_PASS} Hook '$hname': Executable"
+                increment_pass
+            else
+                echo -e "  ${TAG_WARN} Hook '$hname': Not marked executable (+x missing)"
+                increment_warn
+            fi
+        done
+    else
+        echo -e "  ${TAG_PASS} Hooks directory: Standard"
+        increment_pass
+    fi
+}
+
+# ==============================================================================
+# SECTION 9: OMARCHY PLUGINS & GITHUB UPSTREAM SYNC
 # ==============================================================================
 scan_plugins() {
-    header "8. OMARCHY PLUGINS & GITHUB UPSTREAM SYNC"
+    header "9. OMARCHY PLUGINS & GITHUB UPSTREAM SYNC"
 
     plugin_dir="$HOME/.config/omarchy/plugins"
     if [ ! -d "$plugin_dir" ]; then
@@ -570,14 +699,14 @@ scan_plugins() {
 
 # ==============================================================================
 # ==============================================================================
-# SECTION 9: AI-POWERED DEEP AUDIT (agy CLI — Gemini 3.7 Flash High)
+# SECTION 10: AI-POWERED DEEP AUDIT (agy CLI — Gemini 3.7 Flash High)
 # ==============================================================================
 # Strategy: pass short directive prompts + --dangerously-skip-permissions so that
 # agy uses its OWN tools (run_command, read_file, search_web) to gather context.
 # This avoids passing a massive shell-built context blob that trips model output errors.
 # ==============================================================================
 scan_ai_audit() {
-    header "9. AI-POWERED DEEP AUDIT (Gemini 3.7 Flash High via agy)"
+    header "10. AI-POWERED DEEP AUDIT (Gemini 3.7 Flash High via agy)"
 
     if ! command -v agy >/dev/null 2>&1; then
         echo -e "  ${TAG_WARN} agy CLI not found — AI audit unavailable"
@@ -689,12 +818,12 @@ summary() {
 # HELP
 # ==============================================================================
 print_help() {
-    echo -e "${BOLD}Omarchy Quattro Deep System Scanner${RESET} v4.0"
+    echo -e "${BOLD}Omarchy System Scanner & Security Auditor${RESET} v5.0"
     echo ""
-    echo "Usage: omarchy-quattro-scan [OPTION]"
+    echo "Usage: omarchy-system-scan [OPTION]"
     echo ""
-    printf "  %-18s %s\n" "(no args)"      "Full scan — all 9 sections"
-    printf "  %-18s %s\n" "--all"          "Full scan — all 9 sections"
+    printf "  %-18s %s\n" "(no args)"      "Full scan — all 10 sections"
+    printf "  %-18s %s\n" "--all"          "Full scan — all 10 sections"
     printf "  %-18s %s\n" "--online, -o"   "Section 1: Online & Mirror Connectivity"
     printf "  %-18s %s\n" "--security, -s" "Section 2: Security & File Robustness"
     printf "  %-18s %s\n" "--hygiene, -h"  "Section 3: Disk Hygiene & Temp Files"
@@ -702,14 +831,16 @@ print_help() {
     printf "  %-18s %s\n" "--threats, -t"  "Section 5: Threat & Persistence Indicators"
     printf "  %-18s %s\n" "--flatpak, -l"  "Section 6: Flatpak Audit"
     printf "  %-18s %s\n" "--appimage, -a" "Section 7: AppImage Audit"
-    printf "  %-18s %s\n" "--plugins, -p"  "Section 8: Plugin GitHub Upstream Sync"
-    printf "  %-18s %s\n" "--ai-audit, -A" "Section 9: AI-powered audit via agy (Gemini 3.7 Flash)"
+    printf "  %-18s %s\n" "--omarchy, -O"  "Section 8: Omarchy Base Configuration & System Integrity"
+    printf "  %-18s %s\n" "--plugins, -p"  "Section 9: Plugin GitHub Upstream Sync"
+    printf "  %-18s %s\n" "--ai-audit, -A" "Section 10: AI-powered audit via agy (Gemini 3.7 Flash)"
     printf "  %-18s %s\n" "--help"         "Show this help"
     echo ""
     echo "Examples:"
-    echo "  omarchy-quattro-scan                  # Full scan"
-    echo "  omarchy-quattro-scan --ai-audit       # AI audit only"
-    echo "  omarchy-quattro-scan --plugins        # Plugin sync check only"
+    echo "  omarchy-system-scan                   # Full scan"
+    echo "  omarchy-system-scan --omarchy         # Omarchy config & integrity check only"
+    echo "  omarchy-system-scan --ai-audit        # AI audit only"
+    echo "  omarchy-system-scan --plugins         # Plugin sync check only"
     echo ""
 }
 
@@ -724,17 +855,18 @@ case "${1:-all}" in
     --threats|-t)   scan_threats ;;
     --flatpak|-l)   scan_flatpaks ;;
     --appimage|-a)  scan_appimages ;;
+    --omarchy|-O)   scan_omarchy_config ;;
     --plugins|-p)   scan_plugins ;;
     --ai-audit|-A)  scan_ai_audit ;;
     --help)         print_help ;;
     --all|all|*)
         echo -e "${BOLD}${MAGENTA}"
         echo "================================================================"
-        echo "   OMARCHY QUATTRO DEEP SYSTEM SCAN & SECURITY AUDIT  v4.0     "
+        echo "      OMARCHY SYSTEM SCAN & SECURITY AUDITOR  v5.0              "
         echo "================================================================"
         echo -e "${RESET}Scan Time : $(date)"
         echo -e "Host      : $(hostname)  |  Kernel: $(uname -r)"
-        echo -e "Omarchy   : $(omarchy version 2>/dev/null || echo 'Omarchy Quattro')"
+        echo -e "Omarchy   : $(omarchy version 2>/dev/null || echo 'Omarchy')"
         echo -e "User      : $USER  |  Home: $HOME"
 
         scan_online
@@ -744,6 +876,7 @@ case "${1:-all}" in
         scan_threats
         scan_flatpaks
         scan_appimages
+        scan_omarchy_config
         scan_plugins
         scan_ai_audit
         summary
