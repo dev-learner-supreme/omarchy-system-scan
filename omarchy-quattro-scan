@@ -1,0 +1,676 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Omarchy Quattro Deep System Scanner & Security Auditor  v3.0
+# ==============================================================================
+# 1. Online Connectivity & Mirror Sync
+# 2. Security & File Robustness (SUID/SGID, permissions, LD_PRELOAD, hooks)
+# 3. Temporary Files & Disk Hygiene
+# 4. Firmware & CPU Microcode (live fwupdmgr)
+# 5. Threat & Persistence Indicators (listeners, crons, systemd, processes)
+# 6. Flatpak Audit (apps, remotes, permissions, updates)
+# 7. AppImage Audit (permissions, integrity, sandboxing)
+# 8. Omarchy Plugins & GitHub Upstream Sync Audit
+# ==============================================================================
+
+# ANSI Colors
+BOLD="\033[1m"
+DIM="\033[2m"
+RED="\033[1;31m"
+GREEN="\033[1;32m"
+YELLOW="\033[1;33m"
+BLUE="\033[1;34m"
+MAGENTA="\033[1;35m"
+CYAN="\033[1;36m"
+WHITE="\033[1;37m"
+RESET="\033[0m"
+
+TAG_PASS="${GREEN}✓ [PASS]${RESET}"
+TAG_WARN="${YELLOW}▲ [WARN]${RESET}"
+TAG_INFO="${BLUE}ℹ [INFO]${RESET}"
+TAG_FAIL="${RED}✗ [FAIL]${RESET}"
+TAG_UPDATE="${MAGENTA}★ [UPDATE]${RESET}"
+
+TOTAL_CHECKS=0
+PASSED_CHECKS=0
+WARNED_CHECKS=0
+FAILED_CHECKS=0
+
+header()     { echo -e "\n${BOLD}${CYAN}━━━ $1 ━━━${RESET}"; }
+subheading() { echo -e "\n${BOLD}${WHITE}▶ $1${RESET}"; }
+increment_pass() { TOTAL_CHECKS=$((TOTAL_CHECKS+1)); PASSED_CHECKS=$((PASSED_CHECKS+1)); }
+increment_warn() { TOTAL_CHECKS=$((TOTAL_CHECKS+1)); WARNED_CHECKS=$((WARNED_CHECKS+1)); }
+increment_fail() { TOTAL_CHECKS=$((TOTAL_CHECKS+1)); FAILED_CHECKS=$((FAILED_CHECKS+1)); }
+
+# ==============================================================================
+# SECTION 1: ONLINE STATUS & CONNECTIVITY
+# ==============================================================================
+scan_online() {
+    header "1. ONLINE STATUS & MIRROR CONNECTIVITY"
+
+    if ping -c 1 -W 2 archlinux.org >/dev/null 2>&1; then
+        echo -e "  ${TAG_PASS} Arch Linux Repositories: Reachable"
+        increment_pass
+    else
+        echo -e "  ${TAG_WARN} Arch Linux Repositories: Unreachable (may affect package sync)"
+        increment_warn
+    fi
+
+    if ping -c 1 -W 2 github.com >/dev/null 2>&1 || curl -fsS --connect-timeout 3 https://api.github.com/zen >/dev/null 2>&1; then
+        echo -e "  ${TAG_PASS} GitHub Connectivity: Reachable"
+        increment_pass
+    else
+        echo -e "  ${TAG_WARN} GitHub Connectivity: Unreachable (plugin remote checks will be skipped)"
+        increment_warn
+    fi
+
+    # checkupdates: exit 0=updates found, exit 2=no updates, other=error
+    if command -v checkupdates >/dev/null 2>&1; then
+        updates_out=$(checkupdates 2>&1)
+        check_exit=$?
+        if [ "$check_exit" -eq 2 ] || { [ "$check_exit" -eq 0 ] && [ -z "$updates_out" ]; }; then
+            echo -e "  ${TAG_PASS} Pacman Packages: Fully up to date"
+            increment_pass
+        elif [ "$check_exit" -eq 0 ] && [ -n "$updates_out" ]; then
+            update_count=$(echo "$updates_out" | grep -c .)
+            echo -e "  ${TAG_UPDATE} Pacman Packages: ${BOLD}${update_count}${RESET} updates pending"
+            echo "$updates_out" | head -n 5 | sed 's/^/      /'
+            [ "$update_count" -gt 5 ] && echo "      ... +$((update_count-5)) more. Run: omarchy update"
+            increment_warn
+        else
+            echo -e "  ${TAG_WARN} checkupdates failed (exit $check_exit) — pacman DB may be locked"
+            increment_warn
+        fi
+    fi
+}
+
+# ==============================================================================
+# SECTION 2: SECURITY & FILE INTEGRITY
+# ==============================================================================
+scan_security() {
+    header "2. SECURITY & FILE ROBUSTNESS"
+
+    # SSH
+    if [ -d "$HOME/.ssh" ]; then
+        ssh_perm=$(stat -c "%a" "$HOME/.ssh" 2>/dev/null || echo "000")
+        if [ "$ssh_perm" = "700" ]; then
+            echo -e "  ${TAG_PASS} ~/.ssh directory: Mode $ssh_perm (Secure)"
+            increment_pass
+        else
+            echo -e "  ${TAG_WARN} ~/.ssh directory: Mode $ssh_perm (Should be 700)"
+            increment_warn
+        fi
+        while IFS= read -r -d '' k; do
+            k_perm=$(stat -c "%a" "$k" 2>/dev/null || echo "000")
+            if [ "$k_perm" = "600" ] || [ "$k_perm" = "400" ]; then
+                echo -e "  ${TAG_PASS} SSH Private Key $(basename "$k"): Mode $k_perm"
+                increment_pass
+            else
+                echo -e "  ${TAG_WARN} SSH Private Key $(basename "$k"): Mode $k_perm (Should be 600)"
+                increment_warn
+            fi
+        done < <(find "$HOME/.ssh" -maxdepth 1 -type f -name "id_*" ! -name "*.pub" -print0 2>/dev/null)
+    fi
+
+    # GPG
+    if [ -d "$HOME/.gnupg" ]; then
+        gpg_perm=$(stat -c "%a" "$HOME/.gnupg" 2>/dev/null || echo "000")
+        if [ "$gpg_perm" = "700" ]; then
+            echo -e "  ${TAG_PASS} ~/.gnupg directory: Mode $gpg_perm (Secure)"
+            increment_pass
+        else
+            echo -e "  ${TAG_WARN} ~/.gnupg directory: Mode $gpg_perm (Should be 700)"
+            increment_warn
+        fi
+    fi
+
+    # LD_PRELOAD
+    if [ -f /etc/ld.so.preload ] && [ -s /etc/ld.so.preload ]; then
+        echo -e "  ${TAG_FAIL} /etc/ld.so.preload is NON-EMPTY — possible library injection!"
+        cat /etc/ld.so.preload | sed 's/^/      /'
+        increment_fail
+    else
+        echo -e "  ${TAG_PASS} /etc/ld.so.preload: Clean (no library injection)"
+        increment_pass
+    fi
+
+    # SUID/SGID — verified against pacman DB (eliminates hardcoded-list false positives)
+    subheading "SUID / SGID Executables (pacman ownership verified)"
+    current_suid=$(find /usr/bin /usr/lib /usr/local/bin /opt -type f \( -perm -4000 -o -perm -2000 \) 2>/dev/null | sort)
+    unowned_suid=""
+    verified_cnt=0
+    for bin in $current_suid; do
+        if pacman -Qo "$bin" >/dev/null 2>&1; then
+            verified_cnt=$((verified_cnt+1))
+        else
+            unowned_suid="${unowned_suid}\n      ${RED}UNOWNED:${RESET} $bin"
+        fi
+    done
+    if [ -z "$unowned_suid" ]; then
+        echo -e "  ${TAG_PASS} All $verified_cnt SUID/SGID binaries owned by official Arch packages"
+        increment_pass
+    else
+        echo -e "  ${TAG_WARN} Unowned SUID/SGID binaries (not in pacman DB):"
+        echo -e "$unowned_suid"
+        increment_warn
+    fi
+
+    # World-Writable Files
+    subheading "World-Writable System Files"
+    ww=$(find /etc /usr /var/log -type f -perm -0002 2>/dev/null)
+    if [ -z "$ww" ]; then
+        echo -e "  ${TAG_PASS} No world-writable files in /etc, /usr, /var/log"
+        increment_pass
+    else
+        echo -e "  ${TAG_FAIL} World-writable files found:"
+        echo "$ww" | sed 's/^/      /'
+        increment_fail
+    fi
+
+    # Temp Executables
+    subheading "Binaries Lurking in Temp Locations"
+    tmp_bins=$(find /tmp /var/tmp /dev/shm -maxdepth 4 -type f -perm /111 2>/dev/null \
+        | grep -v "\.sh$" || true)
+    if [ -z "$tmp_bins" ]; then
+        echo -e "  ${TAG_PASS} No non-script executables found in /tmp, /var/tmp, /dev/shm"
+        increment_pass
+    else
+        echo -e "  ${TAG_WARN} Executables in temp locations (review manually):"
+        echo "$tmp_bins" | sed 's/^/      /'
+        increment_warn
+    fi
+
+    # Omarchy Hooks Audit
+    subheading "Omarchy Automation Hooks Audit"
+    hooks_dir="$HOME/.config/omarchy/hooks"
+    if [ -d "$hooks_dir" ]; then
+        hook_count=0
+        suspicious_hooks=""
+        for hf in "$hooks_dir"/*.d/*  "$hooks_dir"/*; do
+            [ -f "$hf" ] || continue
+            [[ "$hf" == *.sample ]] && continue
+            hook_count=$((hook_count+1))
+            # Check for suspicious patterns in active hooks
+            if grep -qE "curl|wget|eval|base64|nc |ncat|bash -i|/dev/tcp" "$hf" 2>/dev/null; then
+                suspicious_hooks="${suspicious_hooks}\n      ${YELLOW}REVIEW:${RESET} $hf"
+            fi
+        done
+        if [ "$hook_count" -eq 0 ]; then
+            echo -e "  ${TAG_INFO} No active hooks installed (only .sample templates)"
+            increment_pass
+        elif [ -z "$suspicious_hooks" ]; then
+            echo -e "  ${TAG_PASS} $hook_count active hook(s) — no suspicious network/eval patterns"
+            increment_pass
+        else
+            echo -e "  ${TAG_WARN} $hook_count active hook(s) — some use network commands (verify intent):"
+            echo -e "$suspicious_hooks"
+            increment_warn
+        fi
+    fi
+}
+
+# ==============================================================================
+# SECTION 3: DISK HYGIENE
+# ==============================================================================
+scan_hygiene() {
+    header "3. TEMPORARY FILES & DISK HYGIENE"
+
+    root_usage=$(df -h / 2>/dev/null | awk 'NR==2 {print $5 " used (" $4 " free of " $2 ")"}')
+    echo -e "  ${TAG_INFO} Root Disk: ${BOLD}${root_usage:-Unknown}${RESET}"
+
+    if [ -d "$HOME/.cache" ]; then
+        cache_total=$(du -sh "$HOME/.cache" 2>/dev/null | awk '{print $1}')
+        echo -e "  ${TAG_INFO} User Cache (~/.cache): ${BOLD}${cache_total:-0}${RESET}"
+        du -h -d 1 "$HOME/.cache" 2>/dev/null | sort -hr | tail -n +2 | head -n 5 | sed 's/^/        /'
+    fi
+
+    if [ -d "/var/cache/pacman/pkg" ]; then
+        pac_sz=$(du -sh /var/cache/pacman/pkg 2>/dev/null | awk '{print $1}')
+        echo -e "  ${TAG_INFO} Pacman Pkg Cache: ${BOLD}${pac_sz:-0}${RESET}"
+        if command -v paccache >/dev/null 2>&1; then
+            paccache -d 2>/dev/null | grep -E "candidate|disk space" | sed 's/^/      /' || true
+        fi
+    fi
+
+    if command -v journalctl >/dev/null 2>&1; then
+        jsz=$(journalctl --disk-usage 2>/dev/null || true)
+        echo -e "  ${TAG_INFO} Systemd Journal: ${jsz:-Unknown}"
+    fi
+
+    tmp_sz=$(du -sh /tmp 2>/dev/null | awk '{print $1}')
+    vartmp_sz=$(du -sh /var/tmp 2>/dev/null | awk '{print $1}')
+    shm_sz=$(du -sh /dev/shm 2>/dev/null | awk '{print $1}')
+    echo -e "  ${TAG_INFO} Ephemeral: /tmp (${tmp_sz:-0}), /var/tmp (${vartmp_sz:-0}), /dev/shm (${shm_sz:-0})"
+
+    orphans=$(pacman -Qtdq 2>/dev/null || true)
+    if [ -z "$orphans" ]; then
+        echo -e "  ${TAG_PASS} Orphan Packages: None"
+        increment_pass
+    else
+        cnt=$(echo "$orphans" | grep -c .)
+        echo -e "  ${TAG_WARN} $cnt orphan package(s) (unneeded dependencies):"
+        echo "$orphans" | head -n 5 | sed 's/^/      /'
+        increment_warn
+    fi
+}
+
+# ==============================================================================
+# SECTION 4: FIRMWARE & HARDWARE
+# ==============================================================================
+scan_firmware() {
+    header "4. FIRMWARE & HARDWARE INTEGRITY"
+
+    cpu_vendor=$(lscpu 2>/dev/null | awk -F: '/Vendor ID/{gsub(/^ +/,"",$2);print $2}')
+    cpu_model=$(lscpu 2>/dev/null | awk -F: '/Model name/{gsub(/^ +/,"",$2);print $2}')
+    echo -e "  ${TAG_INFO} CPU: ${BOLD}${cpu_vendor:-?} — ${cpu_model:-Unknown}${RESET}"
+
+    ucode=$(journalctl -b -k --no-pager 2>/dev/null | grep -i "microcode: Current revision" | head -n 1 || true)
+    if [ -n "$ucode" ]; then
+        echo -e "  ${TAG_PASS} CPU Microcode: ${ucode#*kernel: }"
+        increment_pass
+    else
+        # Also try /proc/cpuinfo as fallback
+        ucode_ver=$(grep -m1 "microcode" /proc/cpuinfo 2>/dev/null | awk '{print $3}' || true)
+        if [ -n "$ucode_ver" ]; then
+            echo -e "  ${TAG_PASS} CPU Microcode (from /proc/cpuinfo): $ucode_ver"
+            increment_pass
+        else
+            echo -e "  ${TAG_WARN} CPU Microcode: Status not found in journal or /proc/cpuinfo"
+            increment_warn
+        fi
+    fi
+
+    bios_ver=$(cat /sys/devices/virtual/dmi/id/bios_version 2>/dev/null || true)
+    bios_date=$(cat /sys/devices/virtual/dmi/id/bios_date 2>/dev/null || true)
+    board_vendor=$(cat /sys/devices/virtual/dmi/id/board_vendor 2>/dev/null || true)
+    board_name=$(cat /sys/devices/virtual/dmi/id/board_name 2>/dev/null || true)
+    [ -n "$bios_ver" ] && echo -e "  ${TAG_INFO} BIOS/UEFI: ${board_vendor} ${board_name} — v${bios_ver} (${bios_date})"
+
+    missing_fw=$(journalctl -b -k --no-pager 2>/dev/null | grep -iE "missing firmware|firmware failed" | head -n 5 || true)
+    if [ -z "$missing_fw" ]; then
+        echo -e "  ${TAG_PASS} Kernel Firmware: No missing driver firmware warnings"
+        increment_pass
+    else
+        echo -e "  ${TAG_WARN} Kernel Firmware Warnings:"
+        echo "$missing_fw" | sed 's/^/      /'
+        increment_warn
+    fi
+
+    if command -v fwupdmgr >/dev/null 2>&1; then
+        echo -e "  ${TAG_PASS} fwupd: Installed"
+        increment_pass
+        # --no-metadata-check prevents interactive y/n prompt; --no-history avoids DB writes
+        fw_out=$(fwupdmgr get-updates --no-metadata-check --no-history 2>&1 || true)
+        device_cnt=$(echo "$fw_out" | grep -c "Device ID" 2>/dev/null || echo 0)
+        if echo "$fw_out" | grep -qi "No updatable devices\|no updates"; then
+            # Count bullet items (each device listed under "no updates" has a • name line)
+            dev_names=$(echo "$fw_out" | grep "^ •" | wc -l || echo "all")
+            echo -e "  ${TAG_PASS} LVFS Firmware: ${dev_names} device(s) listed — all up to date"
+            increment_pass
+        elif echo "$fw_out" | grep -qi "Upgrade available\|Update available"; then
+            echo -e "  ${TAG_UPDATE} LVFS Firmware Updates Available!"
+            echo "$fw_out" | head -n 10 | sed 's/^/      /'
+            increment_warn
+        else
+            # Catch-all for any other output
+            first_line=$(echo "$fw_out" | head -n 1)
+            echo -e "  ${TAG_INFO} fwupdmgr: $first_line"
+        fi
+    else
+        echo -e "  ${TAG_INFO} fwupd not installed (install 'fwupd' for UEFI/peripheral firmware updates)"
+    fi
+}
+
+# ==============================================================================
+# SECTION 5: THREAT & PERSISTENCE INDICATORS
+# ==============================================================================
+scan_threats() {
+    header "5. THREAT & PERSISTENCE INDICATORS"
+
+    subheading "Active Network Listeners"
+    listeners=$(ss -tulpn 2>/dev/null | grep -E "LISTEN|UNCONN" || true)
+    if [ -n "$listeners" ]; then
+        echo -e "  ${TAG_INFO} Open ports:"
+        echo "$listeners" | awk '{printf "      %-6s %-26s %s\n", $1, $5, $7}' | head -n 14
+    else
+        echo -e "  ${TAG_PASS} No open listeners found"
+        increment_pass
+    fi
+
+    subheading "Persistence: Cron, Timers & Systemd"
+    user_crons=$(crontab -l 2>/dev/null || true)
+    if [ -z "$user_crons" ]; then
+        echo -e "  ${TAG_PASS} User crontab: Empty (no scheduled cron jobs)"
+        increment_pass
+    else
+        echo -e "  ${TAG_INFO} User crontab entries:"
+        echo "$user_crons" | sed 's/^/      /'
+    fi
+
+    # Check /etc/cron.d and /etc/cron.* for unexpected entries
+    unexpected_crons=$(find /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly \
+        -type f 2>/dev/null \
+        | xargs grep -l -E "curl|wget|bash -i|/dev/tcp" 2>/dev/null || true)
+    if [ -n "$unexpected_crons" ]; then
+        echo -e "  ${TAG_WARN} System crons with suspicious network commands:"
+        echo "$unexpected_crons" | sed 's/^/      /'
+        increment_warn
+    fi
+
+    failed_units=$(systemctl --user --failed --no-legend --no-pager 2>/dev/null || true)
+    if [ -z "$failed_units" ]; then
+        echo -e "  ${TAG_PASS} Systemd user units: No failed services"
+        increment_pass
+    else
+        echo -e "  ${TAG_WARN} Failed systemd user units:"
+        echo "$failed_units" | sed 's/^/      /'
+        increment_warn
+    fi
+
+    subheading "Process Integrity"
+    # Processes running from temp/shm paths — these are genuinely suspicious
+    tmp_procs=$(ls -l /proc/*/exe 2>/dev/null | grep -E "/tmp/|/dev/shm/|/var/tmp/" || true)
+    if [ -z "$tmp_procs" ]; then
+        echo -e "  ${TAG_PASS} No processes executing from /tmp or /dev/shm"
+        increment_pass
+    else
+        echo -e "  ${TAG_WARN} Processes running from ephemeral paths:"
+        echo "$tmp_procs" | awk '{print $NF}' | sort -u | sed 's/^/      /'
+        increment_warn
+    fi
+
+    if command -v clamscan >/dev/null 2>&1; then
+        echo -e "  ${TAG_PASS} ClamAV: Installed (signature-based scanning available)"
+        increment_pass
+    else
+        echo -e "  ${TAG_INFO} ClamAV not installed (install 'clamav' for signature-based AV)"
+    fi
+}
+
+# ==============================================================================
+# SECTION 6: FLATPAK AUDIT
+# ==============================================================================
+scan_flatpaks() {
+    header "6. FLATPAK SECURITY AUDIT"
+
+    if ! command -v flatpak >/dev/null 2>&1; then
+        echo -e "  ${TAG_INFO} Flatpak not installed — section skipped"
+        return
+    fi
+
+    # Remotes: flag anything non-Flathub
+    subheading "Flatpak Remotes"
+    remotes=$(flatpak remotes 2>/dev/null || true)
+    if [ -z "$remotes" ]; then
+        echo -e "  ${TAG_INFO} No flatpak remotes configured"
+    else
+        while IFS= read -r remote_line; do
+            [[ "$remote_line" =~ ^Name ]] && continue
+            rname=$(echo "$remote_line" | awk '{print $1}')
+            if [ "$rname" = "flathub" ]; then
+                echo -e "  ${TAG_PASS} Remote: $rname (Official Flathub — trusted)"
+                increment_pass
+            else
+                echo -e "  ${TAG_WARN} Remote: $rname (Non-Flathub — verify it is trusted)"
+                increment_warn
+            fi
+        done <<< "$remotes"
+    fi
+
+    # Installed user apps (not runtimes)
+    subheading "Installed Flatpak Applications"
+    apps=$(flatpak list --app --columns=application,name,version,origin 2>/dev/null || true)
+    if [ -z "$apps" ]; then
+        echo -e "  ${TAG_INFO} No Flatpak applications installed"
+    else
+        app_count=$(echo "$apps" | grep -c . || true)
+        echo -e "  ${TAG_INFO} $app_count installed Flatpak app(s):"
+        echo "$apps" | sed 's/^/      /'
+    fi
+
+    # Updates available?
+    subheading "Flatpak Updates"
+    fp_updates=$(flatpak remote-ls --updates 2>/dev/null || true)
+    if [ -z "$fp_updates" ]; then
+        echo -e "  ${TAG_PASS} All Flatpak apps and runtimes are up to date"
+        increment_pass
+    else
+        upd_cnt=$(echo "$fp_updates" | grep -c . || true)
+        echo -e "  ${TAG_UPDATE} $upd_cnt Flatpak update(s) available:"
+        echo "$fp_updates" | awk '{print $1, $2, $3}' | head -n 8 | sed 's/^/      /'
+        echo -e "      Run: ${CYAN}flatpak update${RESET}"
+        increment_warn
+    fi
+
+    # Per-app permission audit
+    subheading "Flatpak App Permissions"
+    while IFS= read -r app_line; do
+        app_id=$(echo "$app_line" | awk '{print $1}')
+        app_name=$(echo "$app_line" | awk '{print $2}')
+        perms=$(flatpak info --show-permissions "$app_id" 2>/dev/null || true)
+        
+        dangerous_perms=""
+        echo "$perms" | grep -qi "filesystems=host" && dangerous_perms="${dangerous_perms} host-fs"
+        echo "$perms" | grep -qi "sockets=system-bus" && dangerous_perms="${dangerous_perms} system-dbus"
+        echo "$perms" | grep -qi "devices=all" && dangerous_perms="${dangerous_perms} all-devices"
+
+        if [ -n "$dangerous_perms" ]; then
+            echo -e "  ${TAG_WARN} ${BOLD}$app_id${RESET} ($app_name): Broad permissions:${YELLOW}$dangerous_perms${RESET}"
+            increment_warn
+        else
+            echo -e "  ${TAG_PASS} ${BOLD}$app_id${RESET} ($app_name): Permissions appear reasonable"
+            increment_pass
+        fi
+    done <<< "$(flatpak list --app --columns=application,name 2>/dev/null | grep -v "^$" || true)"
+}
+
+# ==============================================================================
+# SECTION 7: APPIMAGE AUDIT
+# ==============================================================================
+scan_appimages() {
+    header "7. APPIMAGE SECURITY AUDIT"
+
+    appimage_dir="$HOME/AppImages"
+    if [ ! -d "$appimage_dir" ]; then
+        # Also scan common locations
+        found=$(find "$HOME" /opt -maxdepth 3 -type f \( -iname "*.AppImage" -o -iname "*.appimage" \) 2>/dev/null | head -n 20)
+        if [ -z "$found" ]; then
+            echo -e "  ${TAG_INFO} No AppImages found in ~/AppImages or common locations"
+            return
+        fi
+    fi
+
+    appimages=$(find "$appimage_dir" "$HOME" /opt -maxdepth 4 -type f \
+        \( -iname "*.AppImage" -o -iname "*.appimage" \) 2>/dev/null | sort -u)
+
+    if [ -z "$appimages" ]; then
+        echo -e "  ${TAG_INFO} No AppImages found"
+        return
+    fi
+
+    ai_count=$(echo "$appimages" | grep -c .)
+    echo -e "  ${TAG_INFO} Found $ai_count AppImage(s)"
+    echo -e "  ${DIM}Note: AppImages run unsandboxed — verify source/signature manually${RESET}"
+
+    for ai in $appimages; do
+        [ -f "$ai" ] || continue
+        ai_name=$(basename "$ai")
+        ai_size=$(du -sh "$ai" 2>/dev/null | awk '{print $1}')
+        ai_perm=$(stat -c "%a" "$ai" 2>/dev/null || echo "?")
+        ai_owner=$(stat -c "%U" "$ai" 2>/dev/null || echo "?")
+        ai_sha=$(sha256sum "$ai" 2>/dev/null | awk '{print $1}' || echo "?")
+        ai_mtime=$(stat -c "%y" "$ai" 2>/dev/null | cut -d' ' -f1 || echo "?")
+
+        echo -e "\n  ${BOLD}${CYAN}◆ AppImage:${RESET} ${BOLD}$ai_name${RESET}"
+        echo -e "    Path     : $ai"
+        echo -e "    Size     : $ai_size  |  Owner: $ai_owner  |  Mode: $ai_perm  |  Modified: $ai_mtime"
+        echo -e "    SHA-256  : $ai_sha"
+
+        # Perm check: should be 755 (rwxr-xr-x) max — warn on 777
+        if [ "$ai_perm" = "777" ]; then
+            echo -e "    ${TAG_WARN} World-writable executable — consider chmod 755"
+            increment_warn
+        else
+            echo -e "    ${TAG_PASS} Permissions: $ai_perm (acceptable)"
+            increment_pass
+        fi
+
+        # Owner check
+        if [ "$ai_owner" = "$USER" ] || [ "$ai_owner" = "root" ]; then
+            echo -e "    ${TAG_PASS} Owner: $ai_owner (expected)"
+            increment_pass
+        else
+            echo -e "    ${TAG_WARN} Owner: $ai_owner (unexpected — should be $USER or root)"
+            increment_warn
+        fi
+    done
+
+    echo -e "\n  ${TAG_INFO} Save SHA-256 hashes above to verify integrity on future scans"
+}
+
+# ==============================================================================
+# SECTION 8: OMARCHY PLUGINS & GITHUB UPSTREAM AUDIT
+# ==============================================================================
+scan_plugins() {
+    header "8. OMARCHY PLUGINS & GITHUB SOURCE AUDIT"
+
+    plugin_dir="$HOME/.config/omarchy/plugins"
+    if [ ! -d "$plugin_dir" ]; then
+        echo -e "  ${TAG_INFO} Plugin directory not found: $plugin_dir"
+        return
+    fi
+
+    plugins=("$plugin_dir"/*)
+    if [ ${#plugins[@]} -eq 0 ] || [ ! -e "${plugins[0]}" ]; then
+        echo -e "  ${TAG_INFO} No plugins installed"
+        return
+    fi
+
+    echo -e "  Found ${BOLD}${#plugins[@]}${RESET} plugin(s) — checking GitHub sync..."
+
+    for p in "${plugins[@]}"; do
+        [ -d "$p" ] || continue
+        pname=$(basename "$p")
+        echo -e "\n  ${BOLD}${CYAN}◆${RESET} ${BOLD}$pname${RESET}"
+
+        if [ ! -d "$p/.git" ]; then
+            echo -e "    ${TAG_INFO} Not a git repository"
+            continue
+        fi
+
+        origin_url=$(git -C "$p" remote get-url origin 2>/dev/null || true)
+        fork_url=$(git -C "$p" remote get-url fork 2>/dev/null || true)
+        branch=$(git -C "$p" branch --show-current 2>/dev/null || echo "detached")
+        short_commit=$(git -C "$p" rev-parse --short HEAD 2>/dev/null || echo "?")
+        commit_msg=$(git -C "$p" log -1 --pretty=format:"%s (%cr)" 2>/dev/null || true)
+        dirty=$(git -C "$p" status --porcelain 2>/dev/null || true)
+
+        echo -e "    ${DIM}Source :${RESET} ${origin_url:-None}"
+        [ -n "$fork_url" ] && echo -e "    ${DIM}Fork   :${RESET} $fork_url"
+        echo -e "    ${DIM}Head   :${RESET} $branch @ $short_commit — \"$commit_msg\""
+
+        # Working tree cleanliness
+        if [ -n "$dirty" ]; then
+            echo -e "    ${TAG_WARN} Working tree: DIRTY (local modifications)"
+            echo "$dirty" | head -n 3 | sed 's/^/        /'
+            increment_warn
+        else
+            echo -e "    ${TAG_PASS} Working tree: Clean"
+            increment_pass
+        fi
+
+        # Upstream sync check
+        check_remote="${origin_url:-$fork_url}"
+        if [ -n "$check_remote" ] && [ "$branch" != "detached" ]; then
+            remote_head=$(git ls-remote "$check_remote" "refs/heads/$branch" 2>/dev/null | awk '{print $1}' || true)
+            local_head=$(git -C "$p" rev-parse HEAD 2>/dev/null || true)
+
+            if [ -z "$remote_head" ]; then
+                echo -e "    ${TAG_INFO} Remote branch '$branch' not found — may be a local or fork branch"
+                increment_pass
+            elif [ "$remote_head" = "$local_head" ]; then
+                echo -e "    ${TAG_PASS} Upstream: Up to date with origin/$branch"
+                increment_pass
+            else
+                echo -e "    ${TAG_UPDATE} Upstream: Update available on GitHub"
+                echo -e "        Local  : $short_commit"
+                echo -e "        Remote : ${remote_head:0:7}"
+                echo -e "        Update : git -C $p pull"
+                increment_warn
+            fi
+        fi
+    done
+}
+
+# ==============================================================================
+# SUMMARY
+# ==============================================================================
+summary() {
+    header "SCAN SUMMARY & RECOMMENDED ACTIONS"
+    echo -e "  ${BOLD}Total Checks:${RESET} $TOTAL_CHECKS"
+    echo -e "  ${GREEN}Passed  :${RESET} $PASSED_CHECKS"
+    echo -e "  ${YELLOW}Warnings:${RESET} $WARNED_CHECKS"
+    echo -e "  ${RED}Failures:${RESET} $FAILED_CHECKS"
+
+    echo -e "\n${BOLD}Maintenance Commands:${RESET}"
+    echo -e "  ${CYAN}System update:${RESET}          omarchy update"
+    echo -e "  ${CYAN}Flatpak update:${RESET}         flatpak update"
+    echo -e "  ${CYAN}Plugin update:${RESET}          git -C ~/.config/omarchy/plugins/<name> pull"
+    echo -e "  ${CYAN}Clean pacman cache:${RESET}     paccache -r"
+    echo -e "  ${CYAN}Vacuum journals:${RESET}        journalctl --vacuum-time=7d"
+    echo -e "  ${CYAN}UEFI updates:${RESET}           fwupdmgr update"
+    echo ""
+}
+
+# ==============================================================================
+# CLI DISPATCH
+# ==============================================================================
+print_help() {
+    echo -e "${BOLD}Omarchy Quattro Deep System Scanner${RESET} v3.0"
+    echo ""
+    echo "Usage: omarchy-quattro-scan [OPTION]"
+    echo ""
+    echo "  (no args)      Run full scan (all sections)"
+    echo "  --all, all     Run full scan"
+    echo "  --online, -o   Section 1: Online & Mirror Connectivity"
+    echo "  --security, -s Section 2: Security & File Robustness"
+    echo "  --hygiene, -h  Section 3: Disk Hygiene & Temp Files"
+    echo "  --firmware, -f Section 4: Firmware & Hardware"
+    echo "  --threats, -t  Section 5: Threats & Persistence"
+    echo "  --flatpak, -l  Section 6: Flatpak Audit"
+    echo "  --appimage, -a Section 7: AppImage Audit"
+    echo "  --plugins, -p  Section 8: Omarchy Plugin Audit"
+    echo "  --help         Show this help"
+    echo ""
+}
+
+case "${1:-all}" in
+    --online|-o)   scan_online ;;
+    --security|-s) scan_security ;;
+    --hygiene|-h)  scan_hygiene ;;
+    --firmware|-f) scan_firmware ;;
+    --threats|-t)  scan_threats ;;
+    --flatpak|-l)  scan_flatpaks ;;
+    --appimage|-a) scan_appimages ;;
+    --plugins|-p)  scan_plugins ;;
+    --help)        print_help ;;
+    --all|all|*)
+        echo -e "${BOLD}${MAGENTA}"
+        echo "================================================================"
+        echo "   OMARCHY QUATTRO DEEP SYSTEM SCAN & SECURITY AUDIT  v3.0     "
+        echo "================================================================"
+        echo -e "${RESET}Scan Time : $(date)"
+        echo -e "Host      : $(hostname)  |  Kernel: $(uname -r)"
+        echo -e "Omarchy   : $(omarchy version 2>/dev/null || echo 'Omarchy Quattro')"
+        echo -e "User      : $USER  |  Home: $HOME"
+
+        scan_online
+        scan_security
+        scan_hygiene
+        scan_firmware
+        scan_threats
+        scan_flatpaks
+        scan_appimages
+        scan_plugins
+        summary
+        ;;
+esac
